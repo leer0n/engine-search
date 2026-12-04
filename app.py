@@ -85,9 +85,10 @@ async def serp_get(http, params):
 
 
 async def google(c, img, opts):
-    allr, vis, ex = await asyncio.gather(GoogleLens(client=c).search(file=img),
-                                         GoogleLens(client=c, search_type="visual_matches").search(file=img),
-                                         GoogleLens(client=c, search_type="exact_matches").search(file=img), return_exceptions=True)
+    cc, words = opts.get("country") or "US", (opts.get("q") or None)
+    allr, vis, ex = await asyncio.gather(GoogleLens(client=c, country=cc).search(file=img, q=words),
+                                         GoogleLens(client=c, search_type="visual_matches", country=cc).search(file=img, q=words),
+                                         GoogleLens(client=c, search_type="exact_matches", country=cc).search(file=img), return_exceptions=True)
     if all(isinstance(x, Exception) for x in (allr, vis, ex)):
         raise allr
     ok = lambda r: not isinstance(r, Exception)
@@ -206,7 +207,7 @@ async def scan(req: Request):
     if img is None:
         return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
     key, url = hold_image(req, img, ctype, HOLD_SECONDS)
-    opts = {"similar": bool(body.get("similar")), "url": url}
+    opts = {"similar": bool(body.get("similar")), "url": url, "country": country_of(body), "q": words_of(body)}
     chosen = [k for k in (body.get("engines") or ENGINES) if k in ENGINES] or list(ENGINES)
     done = await asyncio.gather(*(run(k, img, opts) for k in chosen))
     return {"image_url": url, "engines": {NAMES[k]: v for k, v in done}}
@@ -238,7 +239,7 @@ async def one_engine(name: str, req: Request):
     if img is None:
         return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
     key, url = hold_image(req, img, ctype, 300 if name in ("google", "yandex") else HOLD_SECONDS)
-    _, res = await run(name, img, {"similar": True, "url": url})
+    _, res = await run(name, img, {"similar": True, "url": url, "country": country_of(body), "q": words_of(body)})
     return {"engine": NAMES[name], "image_url": url, **res}
 
 
@@ -349,7 +350,7 @@ async def deep(req: Request):
                     raise RuntimeError(d.get("error") or f"error {r.status_code}")
                 return d
             lens, yandex, bing, ai = await asyncio.gather(
-                serp({"engine": "google_lens", "url": url, "type": "all", "safe": "off"}),
+                serp({"engine": "google_lens", "url": url, "type": "all", "safe": "off", **({"country": str(body.get("country")).lower()} if body.get("country") else {}), **({"q": words_of(body)} if words_of(body) else {})}),
                 serp({"engine": "yandex_images", "url": url}),
                 serp({"engine": "bing_reverse_image", "image_url": url}),
                 ai_queries(http, q, data_url), return_exceptions=True)
@@ -398,6 +399,15 @@ async def gemini_json(http, system, q, data_urls=None):
     text = await gemini_raw(http, system, content)
     m = re.search(r"\{[\s\S]*\}", text)
     return json.loads(m.group(0)) if m else {}
+
+
+def words_of(body):
+    return str(body.get("gq") or "").strip()[:120]
+
+
+def country_of(body):
+    c = str(body.get("country") or "").upper()
+    return c if re.fullmatch(r"[A-Z]{2}", c) else "US"
 
 
 def body_images(body):
