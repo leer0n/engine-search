@@ -2,3 +2,4 @@ fastapi==0.115.6
 uvicorn[standard]==0.34.0
 PicImageSearch==3.12.11
 httpx==0.28.1
+ddgs==9.16.1
