@@ -4,8 +4,8 @@ PicImageSearch library (https://github.com/kitUIN/PicImageSearch) and returns
 one combined JSON result. The image is kept in memory only and never saved.
 
 Space settings > Variables and secrets:
-  ACCESS_CODE     (secret)   password your friends type on the site
-  ALLOWED_ORIGIN  (variable) your site address, e.g. https://yoursite.netlify.app
+  ACCESS_CODE     (optional) if set, the site must send this code
+  ALLOWED_ORIGIN  (optional) if set, only this site address may use the server
   SAUCENAO_KEY    (secret, optional) free key from saucenao.com for more art searches
 """
 import asyncio, base64, hmac, os, re, time
@@ -20,12 +20,12 @@ from PicImageSearch import (Ascii2D, BaiDu, Bing, Copyseeker, GoogleLens, Iqdb,
 ACCESS_CODE = os.environ.get("ACCESS_CODE", "")
 ORIGIN = os.environ.get("ALLOWED_ORIGIN", "")
 SAUCENAO_KEY = os.environ.get("SAUCENAO_KEY") or None
-LIMIT = 15                 # scans per IP per hour
+LIMIT = 30                 # scans per IP per hour
 MAX_BYTES = 5 * 1024 * 1024
 ENGINE_TIMEOUT = 30
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-app.add_middleware(CORSMiddleware, allow_origins=[ORIGIN] if ORIGIN else [],
+app.add_middleware(CORSMiddleware, allow_origins=[ORIGIN] if ORIGIN else ["*"],
                    allow_methods=["POST"], allow_headers=["Content-Type", "X-Access-Code"])
 hits: dict[str, deque] = defaultdict(deque)
 
@@ -124,7 +124,7 @@ def health():
 async def scan(req: Request):
     if ORIGIN and req.headers.get("origin") != ORIGIN:
         return JSONResponse({"error": "Forbidden"}, 403)
-    if not ACCESS_CODE or not hmac.compare_digest(req.headers.get("x-access-code", ""), ACCESS_CODE):
+    if ACCESS_CODE and not hmac.compare_digest(req.headers.get("x-access-code", ""), ACCESS_CODE):
         return JSONResponse({"error": "Wrong access code"}, 401)
     ip = (req.headers.get("x-forwarded-for") or (req.client.host if req.client else "x")).split(",")[0].strip()
     if limited(ip):
