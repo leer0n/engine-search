@@ -112,7 +112,7 @@ async def yandex(c, img, opts):
         except Exception as e:
             out["similar_error"] = str(e)[:120]
     elif not SERP_KEY:
-        out["similar_error"] = "Open Yandex's similar images with the button below"
+        out["similar_error"] = "More similar images: use the View more button"
     return out
 
 async def bing(c, img, opts):
@@ -168,9 +168,17 @@ async def run(key, img, opts):
             return key, {"error": (type(e).__name__ + ": " + str(e))[:160]}
 
 
-def hold_image(req, img, ctype):
+HOLD_SECONDS = 900   # images stay in memory 15 min so "Open on Google/Yandex" links keep working
+
+
+def hold_image(req, img, ctype, seconds=180):
+    now = time.time()
+    for k in [k for k, v in TEMP.items() if v[2] < now]:
+        TEMP.pop(k, None)
+    while len(TEMP) > 150:
+        TEMP.pop(next(iter(TEMP)))
     key = secrets.token_urlsafe(24)
-    TEMP[key] = (img, ctype, time.time() + 180)
+    TEMP[key] = (img, ctype, now + seconds)
     return key, str(req.base_url).rstrip("/").replace("http://", "https://") + "/img/" + key
 
 
@@ -197,13 +205,10 @@ async def scan(req: Request):
     body, img, ctype = await read_image(req)
     if img is None:
         return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
-    key, url = hold_image(req, img, ctype)
-    try:
-        opts = {"similar": bool(body.get("similar")), "url": url}
-        done = await asyncio.gather(*(run(k, img, opts) for k in ENGINES))
-    finally:
-        TEMP.pop(key, None)
-    return {"engines": {NAMES[k]: v for k, v in done}}
+    key, url = hold_image(req, img, ctype, HOLD_SECONDS)
+    opts = {"similar": bool(body.get("similar")), "url": url}
+    done = await asyncio.gather(*(run(k, img, opts) for k in ENGINES))
+    return {"image_url": url, "engines": {NAMES[k]: v for k, v in done}}
 
 
 @app.post("/engine/{name}")
@@ -217,12 +222,9 @@ async def one_engine(name: str, req: Request):
     body, img, ctype = await read_image(req)
     if img is None:
         return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
-    key, url = hold_image(req, img, ctype)
-    try:
-        _, res = await run(name, img, {"similar": True, "url": url})
-    finally:
-        TEMP.pop(key, None)
-    return {"engine": NAMES[name], **res}
+    key, url = hold_image(req, img, ctype, HOLD_SECONDS)
+    _, res = await run(name, img, {"similar": True, "url": url})
+    return {"engine": NAMES[name], "image_url": url, **res}
 
 
 def gate(req: Request):
