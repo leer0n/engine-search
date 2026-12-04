@@ -115,7 +115,7 @@ ENGINES = {"Google Lens": google, "Yandex": yandex, "Bing": bing, "TinEye": tine
            "IQDB": iqdb, "ascii2d": ascii2d, "trace.moe": tracemoe, "Copyseeker": copyseeker, "Baidu": baidu}
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def health():
     return {"ok": True}
 
