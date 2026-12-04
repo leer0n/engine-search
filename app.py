@@ -212,6 +212,20 @@ async def scan(req: Request):
     return {"image_url": url, "engines": {NAMES[k]: v for k, v in done}}
 
 
+@app.post("/host")
+async def host(req: Request):
+    """Hold an image for 5 minutes at a private link so sites that search by image link can use it."""
+    if (bad := gate(req)):
+        return bad
+    if limited(client_ip(req), "host", 60):
+        return JSONResponse({"error": "Too many uploads. Try again in an hour."}, 429)
+    body, img, ctype = await read_image(req)
+    if img is None:
+        return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
+    _, url = hold_image(req, img, ctype, 300)
+    return {"image_url": url}
+
+
 @app.post("/engine/{name}")
 async def one_engine(name: str, req: Request):
     if (bad := gate(req)):
@@ -544,3 +558,94 @@ async def x_search(req: Request):
                  "xcancel": "https://xcancel.com/" + h.lstrip("@")} for h in handles]
     return {"queries": searchq, "posts": posts[:30], "sotwe": sotwe[:20], "images": pics[:40], "profiles": profiles,
             "partial": bool(pending)}
+
+
+# ---------- My sites: fetch the user's own search pages and pull out image results ----------
+import ipaddress, socket
+from urllib.parse import urljoin, urlparse
+from lxml import html as lxml_html
+
+BAD_IMG = re.compile(r"(logo|icon|sprite|avatar|favicon|blank|pixel|spinner|badge|emoji|\.svg)", re.I)
+UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+      "Accept-Language": "en-US,en;q=0.9"}
+
+
+def public_host(url: str) -> bool:
+    """Block localhost and private networks so the server can't be used to reach internal addresses (SSRF)."""
+    try:
+        p = urlparse(url)
+        if p.scheme not in ("https", "http") or not p.hostname:
+            return False
+        for info in socket.getaddrinfo(p.hostname, None):
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+async def fetch_site(http, name, url):
+    if not public_host(url):
+        return {"name": name, "error": "Address not allowed", "results": []}
+    try:
+        r = await http.get(url, headers=UA, follow_redirects=True)
+        if not public_host(str(r.url)):
+            return {"name": name, "error": "Redirected to an address that is not allowed", "results": []}
+        if r.status_code >= 400:
+            return {"name": name, "error": f"The site answered {r.status_code} (it may block automated visits)", "results": []}
+        text = r.text[:3_000_000]
+    except Exception as e:
+        return {"name": name, "error": type(e).__name__, "results": []}
+    base = str(r.url)
+    try:
+        doc = lxml_html.fromstring(text)
+    except Exception:
+        return {"name": name, "error": "Could not read the page", "results": []}
+    out, seen = [], set()
+    for img in doc.iter("img"):
+        src = img.get("src") or img.get("data-src") or img.get("data-original") or (img.get("srcset") or "").split(" ")[0]
+        if not src or src.startswith("data:") or BAD_IMG.search(src):
+            continue
+        try:
+            w = int(img.get("width") or 0); h = int(img.get("height") or 0)
+        except ValueError:
+            w = h = 0
+        if (w and w < 60) or (h and h < 60):
+            continue
+        thumb = urljoin(base, src)
+        a_el = next((p for p in img.iterancestors("a")), None)
+        link = urljoin(base, a_el.get("href")) if a_el is not None and a_el.get("href") else thumb
+        if thumb in seen or not thumb.startswith("http"):
+            continue
+        seen.add(thumb)
+        title = (img.get("alt") or img.get("title") or (a_el.text_content().strip() if a_el is not None else ""))[:140]
+        out.append({"title": title, "thumb": https(thumb) or thumb, "link": link, "source": name})
+        if len(out) >= 30:
+            break
+    return {"name": name, "results": out, "error": "" if out else "No images found (the site may load results with JavaScript)"}
+
+
+@app.post("/mysites")
+async def my_sites(req: Request):
+    if (bad := gate(req)):
+        return bad
+    if limited(client_ip(req), "mysites", 40):
+        return JSONResponse({"error": "Too many searches. Try again in an hour."}, 429)
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    sites = [(str(s.get("name", ""))[:60] or "Site", str(s.get("url", ""))[:2000]) for s in (body.get("sites") or [])][:8]
+    if not sites:
+        return JSONResponse({"error": "No sites to search"}, 400)
+    async with httpx.AsyncClient(timeout=12, limits=httpx.Limits(max_connections=8)) as http:
+        per = await asyncio.gather(*(fetch_site(http, n, u) for n, u in sites))
+    # best combined: take turns between sites so every site's top results show first
+    best, i = [], 0
+    while len(best) < 30 and any(i < len(s["results"]) for s in per):
+        for s in per:
+            if i < len(s["results"]):
+                best.append(s["results"][i])
+        i += 1
+    return {"best": best[:30], "sites": per}
