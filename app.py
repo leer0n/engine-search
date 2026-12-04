@@ -66,6 +66,11 @@ def clean(items, n=24):
     return [i for i in items if i["link"]][:n]
 
 
+def page_of(r):
+    u = https(getattr(r, "url", ""))
+    return "" if ("/api/" in u or "api." in u.split("/")[2:3][0] if u else True) else u
+
+
 def rows(items, src=""):
     return clean([item(getattr(i, "title", "") or getattr(i, "name", ""), getattr(i, "url", ""), getattr(i, "thumbnail", ""),
                        getattr(i, "source", "") or getattr(i, "domain", "") or src, getattr(i, "similarity", None) or None) for i in (items or [])])
@@ -91,12 +96,14 @@ async def google(c, img, opts):
         for i in getattr(allr, "related_searches", [])[:10]:
             if getattr(i, "title", ""):
                 related.append({"title": str(i.title)[:80], "link": https(getattr(i, "url", ""))})
-    return {"all": rows(allr.raw) if ok(allr) else [], "related": related,
+    return {"page": https(getattr(allr, "url", "")) if ok(allr) else "", "all": rows(allr.raw) if ok(allr) else [], "related": related,
             "exact": rows(ex.raw) if ok(ex) else [], "similar": rows(vis.raw) if ok(vis) else []}
 
 async def yandex(c, img, opts):
     r = await Yandex(client=c).search(file=img)
-    out = {"exact": rows(r.raw), "similar": []}
+    page = https(getattr(r, "url", ""))
+    out = {"exact": rows(r.raw), "similar": [], "page": page,
+           "similar_page": (page + ("&" if "?" in page else "?") + "cbir_page=similar") if page else ""}
     if opts.get("similar") and SERP_KEY and opts.get("url"):
         try:
             async with httpx.AsyncClient(timeout=40) as http:
@@ -105,28 +112,28 @@ async def yandex(c, img, opts):
         except Exception as e:
             out["similar_error"] = str(e)[:120]
     elif not SERP_KEY:
-        out["similar_error"] = "Yandex similar images need a SerpApi key"
+        out["similar_error"] = "Open Yandex's similar images with the button below"
     return out
 
 async def bing(c, img, opts):
     r = await Bing(client=c).search(file=img)
-    return {"exact": rows(getattr(r, "pages_including", [])), "similar": rows(getattr(r, "visual_search", []))}
+    return {"exact": rows(getattr(r, "pages_including", [])), "similar": rows(getattr(r, "visual_search", [])), "page": page_of(r)}
 
 async def tineye(c, img, opts):
     r = await Tineye(client=c).search(file=img)
-    return {"exact": clean([item(i.domain, i.url, i.thumbnail, i.domain) for i in r.raw]), "similar": [], "note": "TinEye only finds copies of the same image"}
+    return {"exact": clean([item(i.domain, i.url, i.thumbnail, i.domain) for i in r.raw]), "similar": [], "note": "TinEye only finds copies of the same image", "page": page_of(r)}
 
 async def saucenao(c, img, opts):
     r = await SauceNAO(client=c, api_key=SAUCENAO_KEY).search(file=img)
-    return {"exact": rows([i for i in r.raw if i.similarity >= 80]), "similar": rows([i for i in r.raw if 50 <= i.similarity < 80])}
+    return {"exact": rows([i for i in r.raw if i.similarity >= 80]), "similar": rows([i for i in r.raw if 50 <= i.similarity < 80]), "page": page_of(r)}
 
 async def iqdb(c, img, opts):
     r = await Iqdb(client=c).search(file=img)
-    return {"exact": rows([i for i in r.raw if i.similarity >= 85], "IQDB"), "similar": rows([i for i in r.raw if i.similarity < 85], "IQDB")}
+    return {"exact": rows([i for i in r.raw if i.similarity >= 85], "IQDB"), "similar": rows([i for i in r.raw if i.similarity < 85], "IQDB"), "page": page_of(r)}
 
 async def ascii2d(c, img, opts):
     r = await Ascii2D(client=c).search(file=img)
-    return {"exact": rows(r.raw[1:], "ascii2d"), "similar": []}
+    return {"exact": rows(r.raw[1:], "ascii2d"), "similar": [], "page": page_of(r)}
 
 async def tracemoe(c, img, opts):
     r = await TraceMoe(client=c).search(file=img, chinese_title=False)
@@ -143,7 +150,7 @@ async def copyseeker(c, img, opts):
 
 async def baidu(c, img, opts):
     r = await BaiDu(client=c).search(file=img)
-    return {"exact": rows(getattr(r, "exact_matches", []), "Baidu"), "similar": rows(r.raw, "Baidu")}
+    return {"exact": rows(getattr(r, "exact_matches", []), "Baidu"), "similar": rows(r.raw, "Baidu"), "page": page_of(r)}
 
 ENGINES = {"google": google, "yandex": yandex, "bing": bing, "tineye": tineye, "sauce": saucenao,
            "iqdb": iqdb, "ascii2d": ascii2d, "trace": tracemoe, "copyseeker": copyseeker, "baidu": baidu}
