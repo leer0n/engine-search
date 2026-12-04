@@ -207,7 +207,8 @@ async def scan(req: Request):
         return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
     key, url = hold_image(req, img, ctype, HOLD_SECONDS)
     opts = {"similar": bool(body.get("similar")), "url": url}
-    done = await asyncio.gather(*(run(k, img, opts) for k in ENGINES))
+    chosen = [k for k in (body.get("engines") or ENGINES) if k in ENGINES] or list(ENGINES)
+    done = await asyncio.gather(*(run(k, img, opts) for k in chosen))
     return {"image_url": url, "engines": {NAMES[k]: v for k, v in done}}
 
 
@@ -222,7 +223,7 @@ async def one_engine(name: str, req: Request):
     body, img, ctype = await read_image(req)
     if img is None:
         return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
-    key, url = hold_image(req, img, ctype, HOLD_SECONDS)
+    key, url = hold_image(req, img, ctype, 300 if name in ("google", "yandex") else HOLD_SECONDS)
     _, res = await run(name, img, {"similar": True, "url": url})
     return {"engine": NAMES[name], "image_url": url, **res}
 
@@ -255,18 +256,10 @@ Reply with ONLY JSON: {"summary":"one line: what they are probably looking for",
 
 
 async def ai_queries(http: httpx.AsyncClient, q: str, data_url: str = ""):
-    if not GEMINI_KEY:
-        raise RuntimeError("AI search is not set up (GEMINI_API_KEY missing)")
     content = [{"type": "text", "text": q or "Find this image and images similar to it."},
                {"type": "image_url", "image_url": {"url": data_url}}] if data_url else q
-    r = await http.post("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                        headers={"Authorization": "Bearer " + GEMINI_KEY},
-                        json={"model": GEMINI_MODEL, "max_tokens": 600,
-                              "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": content}]})
-    if r.status_code != 200:
-        raise RuntimeError(f"AI service error ({r.status_code})")
-    text = (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
-    m = re.search(r"\{[\s\S]*\}", text or "")
+    text = await gemini_raw(http, SYSTEM, content, 600)
+    m = re.search(r"\{[\s\S]*\}", text)
     out = json.loads(m.group(0)) if m else {}
     lst = lambda v: [str(s)[:200] for s in (v if isinstance(v, list) else [])][:8]
     return {"summary": str(out.get("summary", ""))[:300], "queries": lst(out.get("queries")),
@@ -359,22 +352,51 @@ async def deep(req: Request):
             "bing": val(bing, lambda d: {"results": serp_items((d.get("pages_with_this_image") or []) + (d.get("related_content") or []))})}
 
 
-async def gemini_json(http, system, q, data_url=""):
+FALLBACK_MODELS = [m for m in dict.fromkeys([GEMINI_MODEL, "gemini-flash-latest", "gemini-flash-lite-latest"]) if m]
+
+
+async def gemini_raw(http, system, content, max_tokens=700):
     if not GEMINI_KEY:
         raise RuntimeError("AI is not set up (GEMINI_API_KEY missing)")
-    content = [{"type": "text", "text": q or "Analyse this image."}, {"type": "image_url", "image_url": {"url": data_url}}] if data_url else q
-    r = await http.post("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                        headers={"Authorization": "Bearer " + GEMINI_KEY},
-                        json={"model": GEMINI_MODEL, "max_tokens": 700,
-                              "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]})
-    if r.status_code != 200:
-        raise RuntimeError(f"AI service error ({r.status_code})")
-    text = (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
-    m = re.search(r"\{[\s\S]*\}", text or "")
+    last = "AI service error"
+    for model in FALLBACK_MODELS:
+        for attempt in range(2):
+            r = await http.post("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                                headers={"Authorization": "Bearer " + GEMINI_KEY},
+                                json={"model": model, "max_tokens": max_tokens,
+                                      "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]})
+            if r.status_code == 200:
+                return (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+            last = f"AI service error ({r.status_code})"
+            if r.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                await asyncio.sleep(1.5)
+                continue
+            break   # other errors (e.g. 404 unknown model): try the next model
+    raise RuntimeError(last + ". Google's AI is busy, try again in a minute.")
+
+
+async def gemini_json(http, system, q, data_urls=None):
+    if isinstance(data_urls, str):
+        data_urls = [data_urls] if data_urls else []
+    data_urls = [d for d in (data_urls or []) if d][:4]
+    content = ([{"type": "text", "text": q or "Analyse these images."}] +
+               [{"type": "image_url", "image_url": {"url": d}} for d in data_urls]) if data_urls else q
+    text = await gemini_raw(http, system, content)
+    m = re.search(r"\{[\s\S]*\}", text)
     return json.loads(m.group(0)) if m else {}
 
 
-THEME_SYSTEM = """You help find images with the same scene, subject and mood as a given image or description.
+def body_images(body):
+    """Accept 'image' (one) and/or 'images' (up to 4); return list of valid data URLs."""
+    raw = ([body.get("image")] if body.get("image") else []) + list(body.get("images") or [])
+    out = []
+    for d in raw[:4]:
+        if parse_image(str(d))[0] is not None:
+            out.append(str(d))
+    return out, len(raw) != len(out)
+
+
+THEME_SYSTEM = """You help find images with the same scene, subject and mood as the given image(s) or description. If several images are given, work out the theme they share and search for that.
 Describe what matters visually (subject, action, setting, time of day, colours, lighting, style, mood) and write image search queries that would surface matching pictures.
 Never name or guess who a real person is; describe people generically. Nothing sexual involving minors or non-consensual content (return empty queries).
 Reply ONLY JSON: {"description":"one vivid sentence","queries":["5 short image-search queries, most precise first, e.g. 'skater smoking night blue sky'"]}"""
@@ -387,7 +409,7 @@ def ddgs_images(q, n=30):
     out = []
     for backend in ("bing", "duckduckgo"):
         try:
-            for r in DDGS(timeout=15).images(q, safesearch="off", max_results=n, backend=backend):
+            for r in DDGS(timeout=8).images(q, safesearch="off", max_results=n, backend=backend):
                 out.append({"title": str(r.get("title", ""))[:160], "image": https(r.get("image")), "thumb": https(r.get("thumbnail")),
                             "link": https(r.get("url")), "source": str(r.get("source", ""))[:60], "query": q})
         except Exception:
@@ -398,7 +420,7 @@ def ddgs_images(q, n=30):
 def ddgs_text(q, n=10):
     try:
         return [{"title": str(r.get("title", ""))[:160], "link": https(r.get("href")), "text": str(r.get("body", ""))[:240]}
-                for r in DDGS(timeout=15).text(q, safesearch="off", max_results=n)]
+                for r in DDGS(timeout=8).text(q, safesearch="off", max_results=n)]
     except Exception:
         return []
 
@@ -413,22 +435,23 @@ async def theme(req: Request):
         body = await req.json()
     except Exception:
         body = {}
-    data_url, q = str(body.get("image") or ""), str(body.get("q", "")).strip()[:400]
-    if data_url and parse_image(data_url)[0] is None:
-        return JSONResponse({"error": "Image too big or wrong type"}, 400)
-    if not data_url and not q:
+    imgs, bad_img = body_images(body)
+    q = str(body.get("q", "")).strip()[:400]
+    if bad_img:
+        return JSONResponse({"error": "An image is too big or the wrong type"}, 400)
+    if not imgs and not q:
         return JSONResponse({"error": "Add an image or describe the look"}, 400)
-    async with httpx.AsyncClient(timeout=60) as http:
+    note = ""
+    async with httpx.AsyncClient(timeout=45) as http:
         try:
-            plan = await gemini_json(http, THEME_SYSTEM, q or "Find images that look like this.", data_url)
+            plan = await gemini_json(http, THEME_SYSTEM, q or ("Find images with the theme these share." if len(imgs) > 1 else "Find images that look like this."), imgs)
         except Exception as e:
-            if not q:
-                return JSONResponse({"error": str(e)[:200]}, 502)
-            plan = {"description": q, "queries": [q]}
+            note = str(e)[:160]
+            plan = {"description": q, "queries": [q] if q else []}
         queries = [str(x)[:120] for x in (plan.get("queries") or [])][:5] or ([q] if q else [])
         tasks = [asyncio.to_thread(ddgs_images, x, 30) for x in queries[:4]]
         yandex_task = serp_get(http, {"engine": "yandex_images", "text": queries[0]}) if SERP_KEY and queries else None
-        got = await asyncio.gather(*tasks, *( [yandex_task] if yandex_task else [] ), return_exceptions=True)
+        got = await asyncio.gather(*tasks, *([yandex_task] if yandex_task else []), return_exceptions=True)
     pool = []
     for g in got[:len(tasks)]:
         if not isinstance(g, Exception):
@@ -437,6 +460,11 @@ async def theme(req: Request):
         for x in (got[-1].get("images_results") or [])[:30]:
             pool.append({"title": str(x.get("title", ""))[:160], "image": https(x.get("original")), "thumb": https(x.get("thumbnail")),
                          "link": https(x.get("link")), "source": "Yandex", "query": queries[0]})
+    if not queries and imgs:   # AI unavailable: fall back to Yandex/Bing look-alikes of each image
+        found = await asyncio.gather(*(run(k, parse_image(d)[0], {}) for d in imgs[:2] for k in ("yandex", "bing")))
+        for _, res in found:
+            for r in (res.get("similar") or []) + (res.get("exact") or []):
+                pool.append({"title": r["title"], "image": "", "thumb": r["thumb"], "link": r["link"], "source": r["source"], "query": ""})
     seen, score = {}, {}
     for rank, r in enumerate(pool):
         k = r["image"] or r["link"]
@@ -445,7 +473,8 @@ async def theme(req: Request):
         score[k] = score.get(k, 0) + 1 + 1 / (rank + 1)
         seen.setdefault(k, r)
     best = sorted(seen, key=lambda k: -score[k])[:80]
-    return {"description": str(plan.get("description", ""))[:300], "queries": queries, "results": [seen[k] for k in best]}
+    return {"description": str(plan.get("description", "") or ("Look-alike images (AI was busy: " + note + ")" if note else ""))[:300],
+            "queries": queries, "results": [seen[k] for k in best]}
 
 
 X_DOMAINS = ("x.com", "twitter.com", "twimg.com", "sotwe.com", "xcancel.com", "nitter")
@@ -461,47 +490,57 @@ async def x_search(req: Request):
         body = await req.json()
     except Exception:
         body = {}
-    data_url, q = str(body.get("image") or ""), str(body.get("q", "")).strip()[:400]
-    img, ctype = parse_image(data_url) if data_url else (None, None)
-    if data_url and img is None:
-        return JSONResponse({"error": "Image too big or wrong type"}, 400)
-    if not data_url and not q:
+    imgs, bad_img = body_images(body)
+    q = str(body.get("q", "")).strip()[:400]
+    if bad_img:
+        return JSONResponse({"error": "An image is too big or the wrong type"}, 400)
+    if not imgs and not q:
         return JSONResponse({"error": "Type a username, words from a post, or add an image"}, 400)
-    async with httpx.AsyncClient(timeout=60) as http:
+
+    # reverse-image checks start at once, in parallel with the AI step
+    img_jobs = [asyncio.create_task(run(k, parse_image(d)[0], {})) for d in imgs[:3] for k in ("yandex", "bing")]
+    plan = {}
+    if GEMINI_KEY:
         try:
-            plan = await gemini_json(http, X_SYSTEM, q or "Find this on X.", data_url)
+            async with httpx.AsyncClient(timeout=20) as http:
+                plan = await asyncio.wait_for(gemini_json(http, X_SYSTEM, q or "Find these on X.", imgs), 20)
         except Exception:
-            plan = {"queries": [q]} if q else {}
-    queries = [str(x)[:120] for x in (plan.get("queries") or [])][:4] or ([q] if q else [])
-    for h in (plan.get("handles") or [])[:2]:
-        queries.append(str(h)[:40])
-    for t in (plan.get("quotes") or [])[:2]:
-        queries.append('"' + str(t)[:80] + '"')
-    jobs = [asyncio.to_thread(ddgs_text, f"site:x.com {x}", 10) for x in queries[:6]]
-    # Sotwe and xcancel pages that search engines have already indexed (no scraping of those sites)
-    jobs += [asyncio.to_thread(ddgs_text, f"site:sotwe.com {x}", 8) for x in queries[:3]]
-    jobs += [asyncio.to_thread(ddgs_text, f"site:xcancel.com {x}", 8) for x in queries[:2]]
-    jobs += [asyncio.to_thread(ddgs_images, f"site:x.com {x}", 15) for x in queries[:2]]
-    image_hits = []
-    if img is not None:
-        key, url = hold_image(req, img, ctype)
+            plan = {}
+    queries = [str(x)[:120] for x in (plan.get("queries") or [])][:3] or ([q] if q else [])
+    handles = [str(h).strip()[:40] for h in (plan.get("handles") or [])][:3]
+    if q.startswith("@"):
+        handles.insert(0, q.split()[0])
+    handles = list(dict.fromkeys(h if h.startswith("@") else "@" + h for h in handles if h.strip("@")))
+    quotes = ['"' + str(t)[:80] + '"' for t in (plan.get("quotes") or [])][:2]
+    searchq = (queries + quotes + handles)[:5]
+    text_jobs = [asyncio.to_thread(ddgs_text, f"site:x.com {x}", 8) for x in searchq[:4]]
+    text_jobs += [asyncio.to_thread(ddgs_text, f"site:sotwe.com {x}", 8) for x in searchq[:2]]
+    text_jobs += [asyncio.to_thread(ddgs_images, f"site:x.com {searchq[0]}", 15)] if searchq else []
+    done, pending = await asyncio.wait([asyncio.ensure_future(j) for j in text_jobs] + img_jobs, timeout=30)
+    for p in pending:
+        p.cancel()
+    posts, sotwe, pics, seen = [], [], [], set()
+    for t in done:
         try:
-            lens_y = await asyncio.gather(run("google", img, {}), run("yandex", img, {}), run("bing", img, {}))
-        finally:
-            TEMP.pop(key, None)
-        for _, res in lens_y:
-            for r in (res.get("exact") or []) + (res.get("similar") or []):
-                if any(d in r["link"] for d in X_DOMAINS):
-                    image_hits.append(r)
-    got = await asyncio.gather(*jobs, return_exceptions=True)
-    posts, pics, seen = [], [], set()
-    for g in got:
-        if isinstance(g, Exception):
+            res = t.result()
+        except Exception:
             continue
-        for r in g:
+        if isinstance(res, tuple):   # image engine result
+            for r in (res[1].get("exact") or []) + (res[1].get("similar") or []):
+                if any(d in r["link"] for d in X_DOMAINS) and r["link"] not in seen:
+                    seen.add(r["link"]); pics.append(r)
+            continue
+        for r in res:
             if r["link"] in seen or not any(d in r["link"] for d in X_DOMAINS):
                 continue
             seen.add(r["link"])
-            (pics if "image" in r else posts).append(r)
-    return {"queries": queries, "posts": posts[:40], "images": (image_hits + pics)[:40],
-            "handles": [str(h)[:40] for h in (plan.get("handles") or [])][:5]}
+            if "image" in r:
+                pics.append(r)
+            elif "sotwe.com" in r["link"]:
+                sotwe.append(r)
+            else:
+                posts.append(r)
+    profiles = [{"handle": h, "x": "https://x.com/" + h.lstrip("@"), "sotwe": "https://www.sotwe.com/" + h.lstrip("@"),
+                 "xcancel": "https://xcancel.com/" + h.lstrip("@")} for h in handles]
+    return {"queries": searchq, "posts": posts[:30], "sotwe": sotwe[:20], "images": pics[:40], "profiles": profiles,
+            "partial": bool(pending)}
