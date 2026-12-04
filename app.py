@@ -487,8 +487,13 @@ async def theme(req: Request):
         score[k] = score.get(k, 0) + 1 + 1 / (rank + 1)
         seen.setdefault(k, r)
     best = sorted(seen, key=lambda k: -score[k])[:80]
-    return {"description": str(plan.get("description", "") or ("Look-alike images (AI was busy: " + note + ")" if note else ""))[:300],
-            "queries": queries, "results": [seen[k] for k in best]}
+    ordered = [seen[k] for k in best]
+    judged = await ai_rank(ordered, (str(plan.get("description", "")) + " " + q).strip(), imgs[0] if imgs else "")
+    if judged:
+        keep = {r["image"] or r["link"] for r in judged}
+        ordered = judged + [r for r in ordered if (r["image"] or r["link"]) not in keep]
+    return {"judged": bool(judged), "description": str(plan.get("description", "") or ("Look-alike images (AI was busy: " + note + ")" if note else ""))[:300],
+            "queries": queries, "results": ordered}
 
 
 X_DOMAINS = ("x.com", "twitter.com", "twimg.com", "sotwe.com", "xcancel.com", "nitter")
@@ -641,11 +646,110 @@ async def my_sites(req: Request):
         return JSONResponse({"error": "No sites to search"}, 400)
     async with httpx.AsyncClient(timeout=12, limits=httpx.Limits(max_connections=8)) as http:
         per = await asyncio.gather(*(fetch_site(http, n, u) for n, u in sites))
-    # best combined: take turns between sites so every site's top results show first
+    # candidates: take turns between sites so every site is represented
     best, i = [], 0
-    while len(best) < 30 and any(i < len(s["results"]) for s in per):
+    while len(best) < 40 and any(i < len(s["results"]) for s in per):
         for s in per:
             if i < len(s["results"]):
                 best.append(s["results"][i])
         i += 1
-    return {"best": best[:30], "sites": per}
+    want = str(body.get("q", "")).strip()[:300]
+    ref = str(body.get("ref") or "")
+    ref = ref if parse_image(ref)[0] is not None else ""
+    judged = await ai_rank(best, want, ref)
+    return {"best": (judged or best)[:30], "judged": bool(judged), "sites": per}
+
+
+# ---------- AI judging: Gemini looks at the result pictures and ranks them by how well they fit ----------
+RANK_SYSTEM = """You rank image search results by how well they match what the user wants.
+You get the user's search words or theme, sometimes a reference image (the first image, labelled REFERENCE), then numbered candidate images.
+Judge subject, scene, style, mood and colours. Ignore watermarks and site logos. Never identify real people; judge only visual fit.
+Reply ONLY JSON: {"ranking":[{"i":<candidate number>,"score":<0-100>}]} listing only candidates with score 40 or more, best first."""
+
+
+async def thumb_data(http, url):
+    try:
+        if not url or not public_host(url):
+            return None
+        r = await http.get(url, headers=UA, follow_redirects=True)
+        ct = r.headers.get("content-type", "").split(";")[0]
+        if r.status_code != 200 or ct not in ("image/jpeg", "image/png", "image/webp") or len(r.content) > 400_000:
+            return None
+        return f"data:{ct};base64," + base64.b64encode(r.content).decode()
+    except Exception:
+        return None
+
+
+async def ai_rank(items, want: str, ref_data_url: str = "", limit: int = 24):
+    """Return items re-ordered by Gemini's judgement (with 'score'), or None if the AI can't help."""
+    if not GEMINI_KEY or not items or not (want or ref_data_url):
+        return None
+    cands = items[:limit]
+    async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=12)) as http:
+        thumbs = await asyncio.gather(*(thumb_data(http, c.get("thumb") or c.get("image")) for c in cands))
+    usable = [(i, t) for i, t in enumerate(thumbs) if t]
+    if len(usable) < 2:
+        return None
+    content = [{"type": "text", "text": "What the user wants: " + (want or "images like the reference image")}]
+    if ref_data_url:
+        content += [{"type": "text", "text": "REFERENCE"}, {"type": "image_url", "image_url": {"url": ref_data_url}}]
+    for n, (i, t) in enumerate(usable, 1):
+        content += [{"type": "text", "text": f"Candidate {n}"}, {"type": "image_url", "image_url": {"url": t}}]
+    try:
+        async with httpx.AsyncClient(timeout=40) as http:
+            text = await gemini_raw(http, RANK_SYSTEM, content, 500)
+        m = re.search(r"\{[\s\S]*\}", text)
+        ranking = (json.loads(m.group(0)) if m else {}).get("ranking") or []
+    except Exception:
+        return None
+    ranked, used = [], set()
+    for r in ranking:
+        try:
+            n, score = int(r.get("i")), int(r.get("score", 0))
+        except Exception:
+            continue
+        if 1 <= n <= len(usable) and n not in used:
+            used.add(n)
+            ranked.append({**cands[usable[n - 1][0]], "score": max(0, min(100, score))})
+    return ranked or None
+
+
+# ---------- Videos: video results (YouTube, Vimeo, Dailymotion and more) for any search ----------
+def ddgs_videos(q, n=12):
+    try:
+        out = []
+        for r in DDGS(timeout=8).videos(q, safesearch="off", max_results=n):
+            imgs = r.get("images") or {}
+            out.append({"title": str(r.get("title", ""))[:160], "link": https(r.get("content")),
+                        "thumb": https(imgs.get("medium") or imgs.get("large") or imgs.get("small")),
+                        "duration": str(r.get("duration", ""))[:12], "publisher": str(r.get("publisher") or r.get("uploader") or "")[:60],
+                        "published": str(r.get("published", ""))[:10], "query": q})
+        return [o for o in out if o["link"]]
+    except Exception:
+        return []
+
+
+async def videos_for(queries, per=10, total=24):
+    got = await asyncio.gather(*(asyncio.to_thread(ddgs_videos, q, per) for q in [q for q in queries if q][:3]))
+    seen, out = set(), []
+    for i in range(per):                       # take turns between queries
+        for g in got:
+            if i < len(g) and g[i]["link"] not in seen:
+                seen.add(g[i]["link"]); out.append(g[i])
+    return out[:total]
+
+
+@app.post("/videos")
+async def videos(req: Request):
+    if (bad := gate(req)):
+        return bad
+    if limited(client_ip(req), "videos", 60):
+        return JSONResponse({"error": "Too many searches. Try again in an hour."}, 429)
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    qs = [str(x).strip()[:120] for x in ([body.get("q")] + list(body.get("queries") or [])) if x and str(x).strip()][:3]
+    if not qs:
+        return JSONResponse({"error": "Nothing to search"}, 400)
+    return {"videos": await videos_for(qs)}
