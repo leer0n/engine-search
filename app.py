@@ -19,6 +19,7 @@ from collections import defaultdict, deque
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from ddgs import DDGS
 from PicImageSearch import (Ascii2D, BaiDu, Bing, Copyseeker, GoogleLens, Iqdb,
                             Network, SauceNAO, Tineye, TraceMoe, Yandex)
 
@@ -65,63 +66,105 @@ def clean(items, n=24):
     return [i for i in items if i["link"]][:n]
 
 
-async def run(name, coro):
-    try:
-        return name, {"results": await asyncio.wait_for(coro, ENGINE_TIMEOUT)}
-    except asyncio.TimeoutError:
-        return name, {"error": "timed out"}
-    except Exception as e:  # engine changed its site, blocked us, etc.
-        return name, {"error": (type(e).__name__ + ": " + str(e))[:160]}
+def rows(items, src=""):
+    return clean([item(getattr(i, "title", "") or getattr(i, "name", ""), getattr(i, "url", ""), getattr(i, "thumbnail", ""),
+                       getattr(i, "source", "") or getattr(i, "domain", "") or src, getattr(i, "similarity", None) or None) for i in (items or [])])
 
 
-async def google(c, img):
-    r = await GoogleLens(client=c).search(file=img)
-    return clean([item(i.title, i.url, i.thumbnail, getattr(i, "source", "")) for i in r.raw])
+async def serp_get(http, params):
+    r = await http.get("https://serpapi.com/search.json", params={**params, "api_key": SERP_KEY})
+    d = r.json()
+    if r.status_code != 200 or d.get("error"):
+        raise RuntimeError(d.get("error") or f"error {r.status_code}")
+    return d
 
-async def yandex(c, img):
+
+async def google(c, img, opts):
+    allr, vis, ex = await asyncio.gather(GoogleLens(client=c).search(file=img),
+                                         GoogleLens(client=c, search_type="visual_matches").search(file=img),
+                                         GoogleLens(client=c, search_type="exact_matches").search(file=img), return_exceptions=True)
+    if all(isinstance(x, Exception) for x in (allr, vis, ex)):
+        raise allr
+    ok = lambda r: not isinstance(r, Exception)
+    related = []
+    if ok(allr):
+        for i in getattr(allr, "related_searches", [])[:10]:
+            if getattr(i, "title", ""):
+                related.append({"title": str(i.title)[:80], "link": https(getattr(i, "url", ""))})
+    return {"all": rows(allr.raw) if ok(allr) else [], "related": related,
+            "exact": rows(ex.raw) if ok(ex) else [], "similar": rows(vis.raw) if ok(vis) else []}
+
+async def yandex(c, img, opts):
     r = await Yandex(client=c).search(file=img)
-    return clean([item(i.title, i.url, i.thumbnail, getattr(i, "source", "")) for i in r.raw])
+    out = {"exact": rows(r.raw), "similar": []}
+    if opts.get("similar") and SERP_KEY and opts.get("url"):
+        try:
+            async with httpx.AsyncClient(timeout=40) as http:
+                d = await serp_get(http, {"engine": "yandex_images", "url": opts["url"], "tab": "similar"})
+            out["similar"] = serp_items(d.get("images_results"))
+        except Exception as e:
+            out["similar_error"] = str(e)[:120]
+    elif not SERP_KEY:
+        out["similar_error"] = "Yandex similar images need a SerpApi key"
+    return out
 
-async def bing(c, img):
+async def bing(c, img, opts):
     r = await Bing(client=c).search(file=img)
-    rows = list(getattr(r, "pages_including", []) or []) + list(getattr(r, "visual_search", []) or [])
-    return clean([item(getattr(i, "name", "") or getattr(i, "title", ""), i.url, i.thumbnail) for i in rows])
+    return {"exact": rows(getattr(r, "pages_including", [])), "similar": rows(getattr(r, "visual_search", []))}
 
-async def tineye(c, img):
+async def tineye(c, img, opts):
     r = await Tineye(client=c).search(file=img)
-    return clean([item(i.domain, i.url, i.thumbnail, i.domain) for i in r.raw])
+    return {"exact": clean([item(i.domain, i.url, i.thumbnail, i.domain) for i in r.raw]), "similar": [], "note": "TinEye only finds copies of the same image"}
 
-async def saucenao(c, img):
+async def saucenao(c, img, opts):
     r = await SauceNAO(client=c, api_key=SAUCENAO_KEY).search(file=img)
-    return clean([item(i.title, i.url, i.thumbnail, getattr(i, "source", ""), i.similarity) for i in r.raw if i.similarity >= 50])
+    return {"exact": rows([i for i in r.raw if i.similarity >= 80]), "similar": rows([i for i in r.raw if 50 <= i.similarity < 80])}
 
-async def iqdb(c, img):
+async def iqdb(c, img, opts):
     r = await Iqdb(client=c).search(file=img)
-    return clean([item(getattr(i, "source", "") or "IQDB match", i.url, i.thumbnail, getattr(i, "source", ""), i.similarity) for i in r.raw])
+    return {"exact": rows([i for i in r.raw if i.similarity >= 85], "IQDB"), "similar": rows([i for i in r.raw if i.similarity < 85], "IQDB")}
 
-async def ascii2d(c, img):
+async def ascii2d(c, img, opts):
     r = await Ascii2D(client=c).search(file=img)
-    return clean([item(i.title, i.url, i.thumbnail, "ascii2d") for i in r.raw[1:]])
+    return {"exact": rows(r.raw[1:], "ascii2d"), "similar": []}
 
-async def tracemoe(c, img):
+async def tracemoe(c, img, opts):
     r = await TraceMoe(client=c).search(file=img, chinese_title=False)
     out = []
     for i in r.raw[:5]:
         name = i.title_english or i.title_romaji or i.title_native or i.filename
         ep = f" - episode {i.episode}" if i.episode else ""
         out.append(item(f"{name}{ep}", f"https://anilist.co/anime/{i.anilist}", i.thumbnail, "trace.moe", i.similarity))
-    return clean(out)
+    return {"exact": clean(out[:1]), "similar": clean(out[1:])}
 
-async def copyseeker(c, img):
+async def copyseeker(c, img, opts):
     r = await Copyseeker(client=c).search(file=img)
-    return clean([item(i.title, i.url, i.thumbnail, "") for i in r.raw])
+    return {"exact": rows(r.raw), "similar": []}
 
-async def baidu(c, img):
+async def baidu(c, img, opts):
     r = await BaiDu(client=c).search(file=img)
-    return clean([item(i.title, i.url, i.thumbnail, "Baidu") for i in r.raw])
+    return {"exact": rows(getattr(r, "exact_matches", []), "Baidu"), "similar": rows(r.raw, "Baidu")}
 
-ENGINES = {"Google Lens": google, "Yandex": yandex, "Bing": bing, "TinEye": tineye, "SauceNAO": saucenao,
-           "IQDB": iqdb, "ascii2d": ascii2d, "trace.moe": tracemoe, "Copyseeker": copyseeker, "Baidu": baidu}
+ENGINES = {"google": google, "yandex": yandex, "bing": bing, "tineye": tineye, "sauce": saucenao,
+           "iqdb": iqdb, "ascii2d": ascii2d, "trace": tracemoe, "copyseeker": copyseeker, "baidu": baidu}
+NAMES = {"google": "Google Lens", "yandex": "Yandex", "bing": "Bing", "tineye": "TinEye", "sauce": "SauceNAO",
+         "iqdb": "IQDB", "ascii2d": "ascii2d", "trace": "trace.moe", "copyseeker": "Copyseeker", "baidu": "Baidu"}
+
+
+async def run(key, img, opts):
+    async with Network(timeout=ENGINE_TIMEOUT) as client:
+        try:
+            return key, await asyncio.wait_for(ENGINES[key](client, img, opts), ENGINE_TIMEOUT + 15)
+        except asyncio.TimeoutError:
+            return key, {"error": "timed out"}
+        except Exception as e:
+            return key, {"error": (type(e).__name__ + ": " + str(e))[:160]}
+
+
+def hold_image(req, img, ctype):
+    key = secrets.token_urlsafe(24)
+    TEMP[key] = (img, ctype, time.time() + 180)
+    return key, str(req.base_url).rstrip("/").replace("http://", "https://") + "/img/" + key
 
 
 @app.api_route("/", methods=["GET", "HEAD"])
@@ -129,26 +172,50 @@ def health():
     return {"ok": True}
 
 
-@app.post("/scan")
-async def scan(req: Request):
-    if ORIGIN and req.headers.get("origin") != ORIGIN:
-        return JSONResponse({"error": "Forbidden"}, 403)
-    if ACCESS_CODE and not hmac.compare_digest(req.headers.get("x-access-code", ""), ACCESS_CODE):
-        return JSONResponse({"error": "Wrong access code"}, 401)
-    ip = (req.headers.get("x-forwarded-for") or (req.client.host if req.client else "x")).split(",")[0].strip()
-    if limited(ip):
-        return JSONResponse({"error": "Too many scans. Try again in an hour."}, 429)
+async def read_image(req):
     try:
         body = await req.json()
-        m = re.match(r"^data:image/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$", str(body.get("image", "")))
-        img = base64.b64decode(m.group(2)) if m else b""
     except Exception:
-        img = b""
-    if not img or len(img) > MAX_BYTES:
+        body = {}
+    img, ctype = parse_image(str(body.get("image") or ""))
+    return body, img, ctype
+
+
+@app.post("/scan")
+async def scan(req: Request):
+    if (bad := gate(req)):
+        return bad
+    if limited(client_ip(req)):
+        return JSONResponse({"error": "Too many scans. Try again in an hour."}, 429)
+    body, img, ctype = await read_image(req)
+    if img is None:
         return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
-    async with Network(timeout=ENGINE_TIMEOUT) as client:
-        done = await asyncio.gather(*(run(n, f(client, img)) for n, f in ENGINES.items()))
-    return {"engines": dict(done)}
+    key, url = hold_image(req, img, ctype)
+    try:
+        opts = {"similar": bool(body.get("similar")), "url": url}
+        done = await asyncio.gather(*(run(k, img, opts) for k in ENGINES))
+    finally:
+        TEMP.pop(key, None)
+    return {"engines": {NAMES[k]: v for k, v in done}}
+
+
+@app.post("/engine/{name}")
+async def one_engine(name: str, req: Request):
+    if (bad := gate(req)):
+        return bad
+    if name not in ENGINES:
+        return JSONResponse({"error": "Unknown engine"}, 404)
+    if limited(client_ip(req), "engine", 60):
+        return JSONResponse({"error": "Too many searches. Try again in an hour."}, 429)
+    body, img, ctype = await read_image(req)
+    if img is None:
+        return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
+    key, url = hold_image(req, img, ctype)
+    try:
+        _, res = await run(name, img, {"similar": True, "url": url})
+    finally:
+        TEMP.pop(key, None)
+    return {"engine": NAMES[name], **res}
 
 
 def gate(req: Request):
@@ -274,6 +341,158 @@ async def deep(req: Request):
         TEMP.pop(key, None)
     val = lambda r, f: {"error": str(r)[:200]} if isinstance(r, Exception) else f(r)
     return {"ai": None if isinstance(ai, Exception) else ai,
-            "google": val(lens, lambda d: {"results": serp_items(d.get("visual_matches"))}),
+            "google": val(lens, lambda d: {"overview": " ".join(str(b.get("snippet", "")) for b in ((d.get("ai_overview") or {}).get("text_blocks") or []) if isinstance(b, dict))[:1500],
+                                            "all": serp_items(d.get("organic_results")),
+                                            "exact": [x for x in serp_items(d.get("visual_matches")) if x["exact"]],
+                                            "similar": [x for x in serp_items(d.get("visual_matches")) if not x["exact"]],
+                                            "related": [{"title": str(r.get("query", ""))[:80], "link": https(r.get("link"))} for r in (d.get("related_content") or [])[:10]]}),
             "yandex": val(yandex, lambda d: {"results": serp_items(d.get("images_results"))}),
             "bing": val(bing, lambda d: {"results": serp_items((d.get("pages_with_this_image") or []) + (d.get("related_content") or []))})}
+
+
+async def gemini_json(http, system, q, data_url=""):
+    if not GEMINI_KEY:
+        raise RuntimeError("AI is not set up (GEMINI_API_KEY missing)")
+    content = [{"type": "text", "text": q or "Analyse this image."}, {"type": "image_url", "image_url": {"url": data_url}}] if data_url else q
+    r = await http.post("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                        headers={"Authorization": "Bearer " + GEMINI_KEY},
+                        json={"model": GEMINI_MODEL, "max_tokens": 700,
+                              "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]})
+    if r.status_code != 200:
+        raise RuntimeError(f"AI service error ({r.status_code})")
+    text = (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
+    m = re.search(r"\{[\s\S]*\}", text or "")
+    return json.loads(m.group(0)) if m else {}
+
+
+THEME_SYSTEM = """You help find images with the same scene, subject and mood as a given image or description.
+Describe what matters visually (subject, action, setting, time of day, colours, lighting, style, mood) and write image search queries that would surface matching pictures.
+Never name or guess who a real person is; describe people generically. Nothing sexual involving minors or non-consensual content (return empty queries).
+Reply ONLY JSON: {"description":"one vivid sentence","queries":["5 short image-search queries, most precise first, e.g. 'skater smoking night blue sky'"]}"""
+
+X_SYSTEM = """You help find posts on X (Twitter). From the image and/or text, pull out exact visible text, @handles, hashtags and the topic.
+Never identify private people from their face. Reply ONLY JSON: {"handles":["@..."],"quotes":["exact short phrases from the image"],"queries":["3-6 search queries for X posts"]}"""
+
+
+def ddgs_images(q, n=30):
+    out = []
+    for backend in ("bing", "duckduckgo"):
+        try:
+            for r in DDGS(timeout=15).images(q, safesearch="off", max_results=n, backend=backend):
+                out.append({"title": str(r.get("title", ""))[:160], "image": https(r.get("image")), "thumb": https(r.get("thumbnail")),
+                            "link": https(r.get("url")), "source": str(r.get("source", ""))[:60], "query": q})
+        except Exception:
+            continue
+    return out
+
+
+def ddgs_text(q, n=10):
+    try:
+        return [{"title": str(r.get("title", ""))[:160], "link": https(r.get("href")), "text": str(r.get("body", ""))[:240]}
+                for r in DDGS(timeout=15).text(q, safesearch="off", max_results=n)]
+    except Exception:
+        return []
+
+
+@app.post("/theme")
+async def theme(req: Request):
+    if (bad := gate(req)):
+        return bad
+    if limited(client_ip(req), "theme", 20):
+        return JSONResponse({"error": "Too many searches. Try again in an hour."}, 429)
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    data_url, q = str(body.get("image") or ""), str(body.get("q", "")).strip()[:400]
+    if data_url and parse_image(data_url)[0] is None:
+        return JSONResponse({"error": "Image too big or wrong type"}, 400)
+    if not data_url and not q:
+        return JSONResponse({"error": "Add an image or describe the look"}, 400)
+    async with httpx.AsyncClient(timeout=60) as http:
+        try:
+            plan = await gemini_json(http, THEME_SYSTEM, q or "Find images that look like this.", data_url)
+        except Exception as e:
+            if not q:
+                return JSONResponse({"error": str(e)[:200]}, 502)
+            plan = {"description": q, "queries": [q]}
+        queries = [str(x)[:120] for x in (plan.get("queries") or [])][:5] or ([q] if q else [])
+        tasks = [asyncio.to_thread(ddgs_images, x, 30) for x in queries[:4]]
+        yandex_task = serp_get(http, {"engine": "yandex_images", "text": queries[0]}) if SERP_KEY and queries else None
+        got = await asyncio.gather(*tasks, *( [yandex_task] if yandex_task else [] ), return_exceptions=True)
+    pool = []
+    for g in got[:len(tasks)]:
+        if not isinstance(g, Exception):
+            pool += g
+    if yandex_task and not isinstance(got[-1], Exception):
+        for x in (got[-1].get("images_results") or [])[:30]:
+            pool.append({"title": str(x.get("title", ""))[:160], "image": https(x.get("original")), "thumb": https(x.get("thumbnail")),
+                         "link": https(x.get("link")), "source": "Yandex", "query": queries[0]})
+    seen, score = {}, {}
+    for rank, r in enumerate(pool):
+        k = r["image"] or r["link"]
+        if not k or not (r["thumb"] or r["image"]):
+            continue
+        score[k] = score.get(k, 0) + 1 + 1 / (rank + 1)
+        seen.setdefault(k, r)
+    best = sorted(seen, key=lambda k: -score[k])[:80]
+    return {"description": str(plan.get("description", ""))[:300], "queries": queries, "results": [seen[k] for k in best]}
+
+
+X_DOMAINS = ("x.com", "twitter.com", "twimg.com", "sotwe.com", "xcancel.com", "nitter")
+
+
+@app.post("/x")
+async def x_search(req: Request):
+    if (bad := gate(req)):
+        return bad
+    if limited(client_ip(req), "x", 20):
+        return JSONResponse({"error": "Too many searches. Try again in an hour."}, 429)
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    data_url, q = str(body.get("image") or ""), str(body.get("q", "")).strip()[:400]
+    img, ctype = parse_image(data_url) if data_url else (None, None)
+    if data_url and img is None:
+        return JSONResponse({"error": "Image too big or wrong type"}, 400)
+    if not data_url and not q:
+        return JSONResponse({"error": "Type a username, words from a post, or add an image"}, 400)
+    async with httpx.AsyncClient(timeout=60) as http:
+        try:
+            plan = await gemini_json(http, X_SYSTEM, q or "Find this on X.", data_url)
+        except Exception:
+            plan = {"queries": [q]} if q else {}
+    queries = [str(x)[:120] for x in (plan.get("queries") or [])][:4] or ([q] if q else [])
+    for h in (plan.get("handles") or [])[:2]:
+        queries.append(str(h)[:40])
+    for t in (plan.get("quotes") or [])[:2]:
+        queries.append('"' + str(t)[:80] + '"')
+    jobs = [asyncio.to_thread(ddgs_text, f"site:x.com {x}", 10) for x in queries[:6]]
+    # Sotwe and xcancel pages that search engines have already indexed (no scraping of those sites)
+    jobs += [asyncio.to_thread(ddgs_text, f"site:sotwe.com {x}", 8) for x in queries[:3]]
+    jobs += [asyncio.to_thread(ddgs_text, f"site:xcancel.com {x}", 8) for x in queries[:2]]
+    jobs += [asyncio.to_thread(ddgs_images, f"site:x.com {x}", 15) for x in queries[:2]]
+    image_hits = []
+    if img is not None:
+        key, url = hold_image(req, img, ctype)
+        try:
+            lens_y = await asyncio.gather(run("google", img, {}), run("yandex", img, {}), run("bing", img, {}))
+        finally:
+            TEMP.pop(key, None)
+        for _, res in lens_y:
+            for r in (res.get("exact") or []) + (res.get("similar") or []):
+                if any(d in r["link"] for d in X_DOMAINS):
+                    image_hits.append(r)
+    got = await asyncio.gather(*jobs, return_exceptions=True)
+    posts, pics, seen = [], [], set()
+    for g in got:
+        if isinstance(g, Exception):
+            continue
+        for r in g:
+            if r["link"] in seen or not any(d in r["link"] for d in X_DOMAINS):
+                continue
+            seen.add(r["link"])
+            (pics if "image" in r else posts).append(r)
+    return {"queries": queries, "posts": posts[:40], "images": (image_hits + pics)[:40],
+            "handles": [str(h)[:40] for h in (plan.get("handles") or [])][:5]}
