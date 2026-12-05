@@ -676,7 +676,10 @@ async def fetch_site(http, name, url):
         text = r.text[:3_000_000]
     except Exception as e:
         return {"name": name, "error": type(e).__name__, "results": []}
-    base = str(r.url)
+    return parse_results(name, text, str(r.url))
+
+
+def parse_results(name, text, base):
     try:
         doc = lxml_html.fromstring(text)
     except Exception:
@@ -705,6 +708,45 @@ async def fetch_site(http, name, url):
     return {"name": name, "results": out, "error": "" if out else "No images found (the site may load results with JavaScript)"}
 
 
+def find_upload_form(text, base):
+    """Find a normal HTML form with a file field (the site's own image search)."""
+    try:
+        doc = lxml_html.fromstring(text)
+    except Exception:
+        return None
+    for form in doc.iter("form"):
+        f = next((i for i in form.iter("input") if (i.get("type") or "").lower() == "file" and i.get("name")), None)
+        if f is None:
+            continue
+        action = urljoin(base, form.get("action") or base)
+        hidden = {i.get("name"): i.get("value") or "" for i in form.iter("input")
+                  if i.get("name") and (i.get("type") or "text").lower() in ("hidden",)}
+        return {"action": action, "field": f.get("name"), "method": (form.get("method") or "post").lower(), "hidden": hidden}
+    return None
+
+
+async def upload_site(http, name, up, data_url):
+    img, ctype = parse_image(data_url)
+    if img is None:
+        return {"name": name, "results": [], "error": "Add an image to search this site"}
+    action = str(up.get("action", ""))
+    if not public_host(action):
+        return {"name": name, "results": [], "error": "Address not allowed"}
+    try:
+        r = await http.post(action, headers=UA, follow_redirects=True,
+                            data={str(k)[:60]: str(v)[:500] for k, v in (up.get("hidden") or {}).items()},
+                            files={str(up.get("field"))[:60]: ("image." + ctype.split("/")[1], img, ctype)})
+        if not public_host(str(r.url)):
+            return {"name": name, "results": [], "error": "Redirected to an address that is not allowed"}
+        if r.status_code >= 400:
+            return {"name": name, "results": [], "error": f"The site answered {r.status_code} (it may block automated uploads)"}
+    except Exception as e:
+        return {"name": name, "results": [], "error": type(e).__name__}
+    res = parse_results(name, r.text[:3_000_000], str(r.url))
+    res["page"] = str(r.url) if str(r.url) != action else ""
+    return res
+
+
 @app.post("/mysites")
 async def my_sites(req: Request):
     if (bad := gate(req)):
@@ -729,9 +771,18 @@ async def my_sites(req: Request):
         res = [{"title": p["title"], "thumb": p["thumb"] or p["image"], "link": p["link"] or p["image"], "source": name + " via " + p.get("engine", "search")} for p in pics]
         return {"name": name, "results": res[:30], "error": "" if res else "Bing and DuckDuckGo have no indexed images from this site for these words"}
 
-    async with httpx.AsyncClient(timeout=12, limits=httpx.Limits(max_connections=8)) as http:
-        per = await asyncio.gather(*((via_site(str(s.get("name", ""))[:60] or "Site", str(s.get("via", ""))) if s.get("via")
-                                      else fetch_site(http, str(s.get("name", ""))[:60] or "Site", str(s.get("url", ""))[:2000])) for s in raw_sites))
+    ref_img = str(body.get("ref") or "")
+
+    def job(http, s):
+        name = str(s.get("name", ""))[:60] or "Site"
+        if s.get("upload"):
+            return upload_site(http, name, s["upload"], ref_img)
+        if s.get("via"):
+            return via_site(name, str(s.get("via", "")))
+        return fetch_site(http, name, str(s.get("url", ""))[:2000])
+
+    async with httpx.AsyncClient(timeout=20, limits=httpx.Limits(max_connections=8)) as http:
+        per = await asyncio.gather(*(job(http, s) for s in raw_sites))
     # candidates: take turns between sites so every site is represented
     best, i = [], 0
     while len(best) < 40 and any(i < len(s["results"]) for s in per):
@@ -943,6 +994,14 @@ async def probe(req: Request):
     if p.scheme not in ("http", "https") or not p.hostname or not public_host(base):
         return JSONResponse({"error": "Address not allowed"}, 400)
     root = f"{p.scheme}://{p.netloc}"
+    upload = None
+    async with httpx.AsyncClient(timeout=10) as http:
+        try:
+            page = await http.get(base, headers=UA, follow_redirects=True)
+            if public_host(str(page.url)):
+                upload = find_upload_form(page.text[:3_000_000], str(page.url))
+        except Exception:
+            upload = None
     async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=6)) as http:
         async def try_one(path):
             url = root + path.format(q="cats")
@@ -950,7 +1009,8 @@ async def probe(req: Request):
             return path, url, len(r["results"])
         got = await asyncio.gather(*(try_one(x) for x in PROBES), return_exceptions=True)
     good = [g for g in got if not isinstance(g, Exception) and g[2] >= 4]
-    if not good:
-        return {"found": False}
-    path, url, n = max(good, key=lambda g: g[2])
-    return {"found": True, "template": root + path.format(q="{q}"), "images": n}
+    out = {"found": bool(good), "upload": upload}
+    if good:
+        path, url, n = max(good, key=lambda g: g[2])
+        out.update(template=root + path.format(q="{q}"), images=n)
+    return out
