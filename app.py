@@ -36,6 +36,11 @@ app.add_middleware(CORSMiddleware, allow_origins=[ORIGIN] if ORIGIN else ["*"],
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 SERP_KEY = os.environ.get("SERPAPI_KEY", "")
+OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "openrouter/free")   # free models router, reads images too
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")              # text only
+FIRECRAWL_KEY = os.environ.get("FIRECRAWL_API_KEY", "")
 hits: dict[str, deque] = defaultdict(lambda: defaultdict(deque))
 ENGINE_SLOTS = asyncio.Semaphore(4)   # at most 4 engines at once, so the free server doesn't run out of memory
 
@@ -466,9 +471,39 @@ async def deep(req: Request):
 FALLBACK_MODELS = [m for m in dict.fromkeys([GEMINI_MODEL, "gemini-flash-latest", "gemini-flash-lite-latest"]) if m]
 
 
+async def chat_openai_style(http, url, key, model, system, content, max_tokens, extra_headers=None):
+    r = await http.post(url, headers={"Authorization": "Bearer " + key, **(extra_headers or {})},
+                        json={"model": model, "max_tokens": max_tokens,
+                              "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]})
+    if r.status_code != 200:
+        raise RuntimeError(f"{r.status_code}")
+    return (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+
+
 async def gemini_raw(http, system, content, max_tokens=700):
-    if not GEMINI_KEY:
-        raise RuntimeError("AI is not set up (GEMINI_API_KEY missing)")
+    """Gemini first; if it is busy or missing, OpenRouter (free models, can read images), then Groq (text only)."""
+    errors = []
+    if GEMINI_KEY:
+        try:
+            return await gemini_only(http, system, content, max_tokens)
+        except Exception as e:
+            errors.append("Gemini " + str(e)[:60])
+    has_images = isinstance(content, list) and any(c.get("type") == "image_url" for c in content)
+    if OPENROUTER_KEY:
+        try:
+            return await chat_openai_style(http, "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_KEY, OPENROUTER_MODEL,
+                                           system, content, max_tokens, {"X-Title": "Reverse Search Hub"})
+        except Exception as e:
+            errors.append("OpenRouter " + str(e)[:40])
+    if GROQ_KEY and not has_images:
+        try:
+            return await chat_openai_style(http, "https://api.groq.com/openai/v1/chat/completions", GROQ_KEY, GROQ_MODEL, system, content, max_tokens)
+        except Exception as e:
+            errors.append("Groq " + str(e)[:40])
+    raise RuntimeError("All AI services failed (" + "; ".join(errors or ["no AI keys set"]) + "). Try again in a minute.")
+
+
+async def gemini_only(http, system, content, max_tokens=700):
     last = "AI service error"
     for model in FALLBACK_MODELS:
         for attempt in range(2):
@@ -483,7 +518,7 @@ async def gemini_raw(http, system, content, max_tokens=700):
                 await asyncio.sleep(1.5)
                 continue
             break   # other errors (e.g. 404 unknown model): try the next model
-    raise RuntimeError(last + ". Google's AI is busy, try again in a minute.")
+    raise RuntimeError(last)
 
 
 async def gemini_json(http, system, q, data_urls=None):
@@ -540,6 +575,19 @@ def serp_sync(params):
         return {}
 
 
+def firecrawl_search(q, kind, n=20):
+    if not FIRECRAWL_KEY:
+        return []
+    try:
+        r = httpx.post("https://api.firecrawl.dev/v2/search", headers={"Authorization": "Bearer " + FIRECRAWL_KEY},
+                       json={"query": q, "limit": n, "sources": [kind]}, timeout=30)
+        d = (r.json() or {}).get("data") or {}
+        return d.get(kind) or []
+    except Exception as e:
+        DIAG["firecrawl_search"] = str(e)[:150]
+        return []
+
+
 def ddgs_images(q, n=30):
     out = []
     for backend in ("bing", "duckduckgo"):
@@ -551,7 +599,12 @@ def ddgs_images(q, n=30):
         except Exception as e:
             DIAG["images_" + backend] = (type(e).__name__ + ": " + str(e))[:150]
             continue
-    if not out:   # free search blocked: use Google Images through SerpApi (1 search)
+    if not out:   # free search blocked: Firecrawl first
+        for r in firecrawl_search(q, "images", min(n, 20)):
+            img = https(r.get("imageUrl") or r.get("image") or r.get("url"))
+            out.append({"title": str(r.get("title", ""))[:160], "image": img, "thumb": img,
+                        "link": https(r.get("url") or r.get("source")), "source": "", "query": q, "engine": "Firecrawl"})
+    if not out:   # then Google Images through SerpApi (1 search)
         d = serp_sync({"engine": "google_images", "q": q, "safe": "off"})
         for r in (d.get("images_results") or [])[:n]:
             out.append({"title": str(r.get("title", ""))[:160], "image": https(r.get("original")), "thumb": https(r.get("thumbnail")),
@@ -566,7 +619,11 @@ def ddgs_text(q, n=10):
                for r in DDGS(timeout=8).text(q, safesearch="off", max_results=n)]
     except Exception as e:
         DIAG["text"] = (type(e).__name__ + ": " + str(e))[:150]
-    if not out:   # free search blocked: use Google through SerpApi (1 search)
+    if not out:   # free search blocked: Firecrawl first
+        out = [{"title": str(r.get("title", ""))[:160], "link": https(r.get("url")), "text": str(r.get("description", ""))[:240]}
+               for r in firecrawl_search(q, "web", n)]
+        out = [o for o in out if o["link"]]
+    if not out:   # then Google through SerpApi (1 search)
         d = serp_sync({"engine": "google", "q": q, "safe": "off", "num": n})
         out = [{"title": str(r.get("title", ""))[:160], "link": https(r.get("link")), "text": str(r.get("snippet", ""))[:240]}
                for r in (d.get("organic_results") or [])[:n]]
@@ -583,7 +640,8 @@ async def diag():
             DIAG["diag"] = (type(e).__name__ + ": " + str(e))[:150]
             return -1, -1
     t, i = await asyncio.to_thread(test)
-    return {"free_text_results": t, "free_image_results": i, "last_errors": DIAG, "serpapi_key_set": bool(SERP_KEY), "gemini_key_set": bool(GEMINI_KEY)}
+    return {"free_text_results": t, "free_image_results": i, "openrouter_key_set": bool(OPENROUTER_KEY),
+            "groq_key_set": bool(GROQ_KEY), "firecrawl_key_set": bool(FIRECRAWL_KEY), "last_errors": DIAG, "serpapi_key_set": bool(SERP_KEY), "gemini_key_set": bool(GEMINI_KEY)}
 
 
 @app.post("/theme")
@@ -666,7 +724,7 @@ async def x_search(req: Request):
     # reverse-image checks start at once, in parallel with the AI step
     img_jobs = [asyncio.create_task(run(k, parse_image(d)[0], {})) for d in imgs[:3] for k in ("yandex", "bing")]
     plan = {}
-    if GEMINI_KEY:
+    if GEMINI_KEY or OPENROUTER_KEY or GROQ_KEY:
         try:
             async with httpx.AsyncClient(timeout=20) as http:
                 plan = await asyncio.wait_for(gemini_json(http, X_SYSTEM, q or "Find these on X.", imgs), 20)
@@ -785,7 +843,26 @@ async def fetch_one_page(http, name, url):
         return {"name": name, "error": type(e).__name__, "results": []}
     res = parse_results(name, text, str(r.url))
     res["next"] = next_page(text, str(r.url))
+    if not res["results"] and FIRECRAWL_KEY:   # page builds its results with JavaScript: let Firecrawl render it
+        rendered = await firecrawl_render(url)
+        if rendered:
+            res = parse_results(name, rendered, url)
+            res["next"] = next_page(rendered, url)
+            if res["results"]:
+                res["error"] = ""
     return res
+
+
+async def firecrawl_render(url):
+    try:
+        async with httpx.AsyncClient(timeout=60) as fc:
+            r = await fc.post("https://api.firecrawl.dev/v2/scrape", headers={"Authorization": "Bearer " + FIRECRAWL_KEY},
+                              json={"url": url, "formats": ["rawHtml"], "waitFor": 2500, "onlyMainContent": False})
+        d = (r.json() or {}).get("data") or {}
+        return d.get("rawHtml") or d.get("html") or ""
+    except Exception as e:
+        DIAG["firecrawl_scrape"] = str(e)[:150]
+        return ""
 
 
 def parse_results(name, text, base):
@@ -946,7 +1023,7 @@ async def thumb_data(http, url):
 
 async def ai_rank(items, want: str, ref_data_url: str = "", limit: int = 24):
     """Return items re-ordered by Gemini's judgement (with 'score'), or None if the AI can't help."""
-    if not GEMINI_KEY or not items or not (want or ref_data_url):
+    if not (GEMINI_KEY or OPENROUTER_KEY) or not items or not (want or ref_data_url):
         return None
     cands = items[:limit]
     async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=12)) as http:
