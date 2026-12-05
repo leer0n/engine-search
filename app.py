@@ -139,6 +139,22 @@ async def yandex(c, img, opts):
         out["similar_error"] = "More similar images: use the View more button"
     return out
 
+async def yandex_ru(c, img, opts):
+    r = await Yandex(client=c, base_url="https://yandex.ru").search(file=img)
+    page = https(getattr(r, "url", ""))
+    out = {"exact": rows(r.raw), "similar": [], "page": page}
+    if opts.get("similar") and SERP_KEY and opts.get("url"):
+        try:
+            async with httpx.AsyncClient(timeout=40) as http:
+                d = await serp_get(http, {"engine": "yandex_images", "url": opts["url"], "tab": "similar", "yandex_domain": "yandex.ru"})
+            out["similar"] = serp_items(d.get("images_results"))
+        except Exception as e:
+            out["similar_error"] = str(e)[:120]
+    elif not SERP_KEY:
+        out["similar_error"] = "More similar images: use the View more button"
+    return out
+
+
 async def bing(c, img, opts):
     r = await Bing(client=c).search(file=img)
     return {"exact": rows(getattr(r, "pages_including", [])), "similar": rows(getattr(r, "visual_search", [])), "page": page_of(r)}
@@ -198,8 +214,8 @@ async def reddit_engine(c, img, opts):
 
 
 ENGINES = {"google": google, "yandex": yandex, "bing": bing, "tineye": tineye, "sauce": saucenao,
-           "iqdb": iqdb, "ascii2d": ascii2d, "trace": tracemoe, "copyseeker": copyseeker, "baidu": baidu, "reddit": reddit_engine}
-NAMES = {"reddit": "Reddit", "google": "Google Lens", "yandex": "Yandex", "bing": "Bing", "tineye": "TinEye", "sauce": "SauceNAO",
+           "iqdb": iqdb, "ascii2d": ascii2d, "trace": tracemoe, "copyseeker": copyseeker, "baidu": baidu, "reddit": reddit_engine, "yandexru": yandex_ru}
+NAMES = {"reddit": "Reddit", "yandexru": "Yandex RU", "google": "Google Lens", "yandex": "Yandex", "bing": "Bing", "tineye": "TinEye", "sauce": "SauceNAO",
          "iqdb": "IQDB", "ascii2d": "ascii2d", "trace": "trace.moe", "copyseeker": "Copyseeker", "baidu": "Baidu"}
 
 
@@ -285,7 +301,7 @@ async def one_engine(name: str, req: Request):
     body, img, ctype = await read_image(req)
     if img is None:
         return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
-    key, url = hold_image(req, img, ctype, 300 if name in ("google", "yandex") else HOLD_SECONDS)
+    key, url = hold_image(req, img, ctype, 300 if name in ("google", "yandex", "yandexru") else HOLD_SECONDS)
     _, res = await run(name, img, {"similar": True, "url": url, "country": country_of(body), "q": words_of(body)})
     return {"engine": NAMES[name], "image_url": url, **res}
 
