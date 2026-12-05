@@ -714,11 +714,23 @@ async def my_sites(req: Request):
         body = await req.json()
     except Exception:
         body = {}
-    sites = [(str(s.get("name", ""))[:60] or "Site", str(s.get("url", ""))[:2000]) for s in (body.get("sites") or [])][:8]
-    if not sites:
+    raw_sites = (body.get("sites") or [])[:8]
+    if not raw_sites:
         return JSONResponse({"error": "No sites to search"}, 400)
+    want_q = str(body.get("q", "")).strip()[:200]
+
+    async def via_site(name, domain):
+        """For sites whose address never changes: search that site through Bing and DuckDuckGo instead."""
+        domain = re.sub(r"[^a-z0-9.-]", "", domain.lower())[:100]
+        if not domain or not want_q:
+            return {"name": name, "results": [], "error": "Type words to search this site"}
+        pics = await asyncio.to_thread(ddgs_images, f"site:{domain} {want_q}", 30)
+        res = [{"title": p["title"], "thumb": p["thumb"] or p["image"], "link": p["link"] or p["image"], "source": name} for p in pics]
+        return {"name": name, "results": res[:30], "error": "" if res else "Bing and DuckDuckGo have no indexed images from this site for these words"}
+
     async with httpx.AsyncClient(timeout=12, limits=httpx.Limits(max_connections=8)) as http:
-        per = await asyncio.gather(*(fetch_site(http, n, u) for n, u in sites))
+        per = await asyncio.gather(*((via_site(str(s.get("name", ""))[:60] or "Site", str(s.get("via", ""))) if s.get("via")
+                                      else fetch_site(http, str(s.get("name", ""))[:60] or "Site", str(s.get("url", ""))[:2000])) for s in raw_sites))
     # candidates: take turns between sites so every site is represented
     best, i = [], 0
     while len(best) < 40 and any(i < len(s["results"]) for s in per):
