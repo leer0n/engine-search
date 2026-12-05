@@ -71,6 +71,8 @@ def thumb_ok(t) -> str:
     t = str(t or "")
     if t.startswith("//"):
         t = "https:" + t
+    if t.startswith("http://"):          # e.g. Baidu: most image hosts also serve https
+        t = "https://" + t[7:]
     if re.match(r"^data:image/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$", t) and len(t) < 200_000:
         return t
     return https(t)
@@ -797,11 +799,49 @@ async def thumb(u: str, req: Request):
     if not u.startswith("https://") or len(u) > 2000 or not public_host(u):
         return Response(status_code=400)
     try:
+        host = urlparse(u).hostname or ""
+        hdr = {**UA, "Referer": "https://image.baidu.com/"} if ("baidu" in host or "bdimg" in host or "bdstatic" in host) else UA
         async with httpx.AsyncClient(timeout=10) as http:
-            r = await http.get(u, headers=UA, follow_redirects=True)
+            r = await http.get(u, headers=hdr, follow_redirects=True)
+            if r.status_code != 200 and u.startswith("https://"):   # some hosts only answer on http
+                r = await http.get("http://" + u[8:], headers=hdr, follow_redirects=True)
         ct = r.headers.get("content-type", "").split(";")[0]
         if r.status_code != 200 or not ct.startswith("image/") or ct == "image/svg+xml" or len(r.content) > 600_000:
             return Response(status_code=404)
         return Response(r.content, media_type=ct, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
     except Exception:
         return Response(status_code=404)
+
+
+# ---------- Reddit: posts and pictures from Reddit for any search ----------
+def reddit_posts(q, n=8):
+    out = []
+    for r in ddgs_text(f"site:reddit.com {q}", n):
+        m = re.search(r"reddit\.com/r/([^/]+)/", r["link"])
+        if m and "/comments/" in r["link"]:
+            out.append({**r, "sub": "r/" + m.group(1), "query": q})
+    return out
+
+
+@app.post("/reddit")
+async def reddit(req: Request):
+    if (bad := gate(req)):
+        return bad
+    if limited(client_ip(req), "reddit", 60):
+        return JSONResponse({"error": "Too many searches. Try again in an hour."}, 429)
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    qs = [str(x).strip()[:120] for x in ([body.get("q")] + list(body.get("queries") or [])) if x and str(x).strip()][:3]
+    if not qs:
+        return JSONResponse({"error": "Nothing to search"}, 400)
+    texts = await asyncio.gather(*(asyncio.to_thread(reddit_posts, q, 8) for q in qs))
+    pics = await asyncio.to_thread(ddgs_images, f"site:reddit.com {qs[0]}", 20)
+    seen, posts = set(), []
+    for i in range(8):                       # take turns between searches
+        for t in texts:
+            if i < len(t) and t[i]["link"] not in seen:
+                seen.add(t[i]["link"]); posts.append(t[i])
+    pics = [p for p in pics if "redd" in (p["link"] + p["image"])][:20]
+    return {"posts": posts[:20], "images": pics}
