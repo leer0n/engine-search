@@ -866,3 +866,29 @@ async def reddit(req: Request):
                 seen.add(t[i]["link"]); posts.append(t[i])
     pics = [p for p in pics if "redd" in (p["link"] + p["image"])][:20]
     return {"posts": posts[:20], "images": pics}
+
+
+# ---------- AI image reader: Gemini describes the image and reads its text ----------
+READ_SYSTEM = """Describe the image for someone trying to find where it comes from.
+Read ALL visible text exactly (captions, usernames/@handles, watermarks, signs, subtitles, UI of the app it was screenshotted from).
+Name famous places, products, games, shows, logos or artworks if you recognise them. Never name or guess who a real person is; describe people generically.
+Reply ONLY JSON: {"caption":"2-3 sentence description","text":"all visible text, or empty","handles":["@..."],"queries":["4-6 search queries to find this image or its source"]}"""
+
+
+@app.post("/read")
+async def read_image_ai(req: Request):
+    if (bad := gate(req)):
+        return bad
+    if limited(client_ip(req), "read", 40):
+        return JSONResponse({"error": "Too many reads. Try again in an hour."}, 429)
+    body, img, ctype = await read_image(req)
+    if img is None:
+        return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
+    try:
+        async with httpx.AsyncClient(timeout=45) as http:
+            d = await gemini_json(http, READ_SYSTEM, "Read this image.", [str(body.get("image"))])
+    except Exception as e:
+        return JSONResponse({"error": str(e)[:200]}, 502)
+    lst = lambda v: [str(s)[:150] for s in (v if isinstance(v, list) else [])][:8]
+    return {"caption": str(d.get("caption", ""))[:800], "text": str(d.get("text", ""))[:1500],
+            "handles": lst(d.get("handles")), "queries": lst(d.get("queries"))}
