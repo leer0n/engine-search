@@ -41,6 +41,17 @@ OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "openrouter/free")   # fre
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")              # text only
 FIRECRAWL_KEY = os.environ.get("FIRECRAWL_API_KEY", "")
+EXA_KEY = os.environ.get("EXA_API_KEY", "")
+TAVILY_KEY = os.environ.get("TAVILY_API_KEY", "")
+JINA_KEY = os.environ.get("JINA_API_KEY", "")
+SEARCHAPI_KEY = os.environ.get("SEARCHAPI_KEY", "")
+LANGSEARCH_KEY = os.environ.get("LANGSEARCH_API_KEY", "")
+CRAWL4AI_KEY = os.environ.get("CRAWL4AI_API_KEY", "")
+SCRAPINGBEE_KEY = os.environ.get("SCRAPINGBEE_API_KEY", "")
+ALTERLAB_KEY = os.environ.get("ALTERLAB_API_KEY", "")
+BRIGHTDATA_KEY = os.environ.get("BRIGHTDATA_API_KEY", "")
+BRIGHTDATA_ZONE = os.environ.get("BRIGHTDATA_ZONE", "web_unlocker1")
+NINJA_KEY = os.environ.get("OPENWEBNINJA_API_KEY", "")
 hits: dict[str, deque] = defaultdict(lambda: defaultdict(deque))
 ENGINE_SLOTS = asyncio.Semaphore(4)   # at most 4 engines at once, so the free server doesn't run out of memory
 
@@ -117,9 +128,16 @@ async def google(c, img, opts):
     allr, vis, ex = await asyncio.gather(GoogleLens(client=c, country=cc).search(file=img, q=words),
                                          GoogleLens(client=c, search_type="visual_matches", country=cc).search(file=img, q=words),
                                          GoogleLens(client=c, search_type="exact_matches", country=cc).search(file=img), return_exceptions=True)
+    ok = lambda r: not isinstance(r, Exception)
+    empty = all((not ok(x)) or not rows(x.raw) for x in (allr, vis, ex))
+    if empty and NINJA_KEY and opts.get("url"):
+        hits = find_items(await asyncio.to_thread(ninja_get, "reverse-image-search/reverse-image-search", {"url": opts["url"]}, 40) or {})
+        res = [item(first_str(h, "title")[:160], https(first_str(h, "link", "url")), https(first_str(h, "image", "thumbnail")), first_str(h, "domain")) for h in hits[:40]]
+        res = [r for r in res if r.get("url") or r.get("link")]
+        if res:
+            return {"page": "", "all": res, "related": [], "exact": [], "similar": res, "note": "Google Lens results via OpenWeb Ninja"}
     if all(isinstance(x, Exception) for x in (allr, vis, ex)):
         raise allr
-    ok = lambda r: not isinstance(r, Exception)
     related = []
     if ok(allr):
         for i in getattr(allr, "related_searches", [])[:10]:
@@ -211,6 +229,8 @@ async def reddit_engine(c, img, opts):
     similar = []
     if related:
         media, _ = await asyncio.to_thread(reddit_media, related[0], 40)
+        if not media:
+            media, _ = await asyncio.to_thread(redlib_search, related[0], 40)
         if media:
             similar = [{"title": m["title"], "link": m["link"], "thumb": m["thumb"], "source": m["sub"] + (" · video" if m["video"] else "")} for m in media]
         else:
@@ -223,16 +243,22 @@ async def reddit_engine(c, img, opts):
             "note": "No Reddit posts with this image were found" if not exact else ""}
 
 
+NITTERS = [x.strip().rstrip("/") for x in os.environ.get("NITTER_INSTANCES", "https://xcancel.com,https://nitter.poast.org,https://nitter.privacyredirect.com,https://nitter.tiekoetter.com").split(",") if x.strip()]
+
+
 def xcancel_search(q, n=20):
-    """X posts from xcancel's own search page. If xcancel asks for a browser check, we skip it (no bypassing)."""
-    try:
-        r = httpx.get("https://xcancel.com/search", params={"f": "tweets", "q": q}, headers=UA, timeout=12, follow_redirects=True)
-        if r.status_code != 200 or "timeline-item" not in r.text:
-            DIAG["xcancel"] = f"status {r.status_code}, no timeline (may require a browser check)"
-            return [], []
-        doc = lxml_html.fromstring(r.text)
-    except Exception as e:
-        DIAG["xcancel"] = (type(e).__name__ + ": " + str(e))[:150]
+    """X posts from public Nitter instances' own search (xcancel and others). Any that asks for a browser check is skipped, never forced."""
+    doc, base = None, ""
+    for inst in NITTERS:
+        try:
+            r = httpx.get(inst + "/search", params={"f": "tweets", "q": q}, headers=UA, timeout=10, follow_redirects=True)
+            if r.status_code == 200 and "timeline-item" in r.text:
+                doc, base = lxml_html.fromstring(r.text), inst
+                break
+            DIAG["nitter_" + inst.split("//")[-1]] = f"status {r.status_code}, no timeline (may require a browser check)"
+        except Exception as e:
+            DIAG["nitter_" + inst.split("//")[-1]] = (type(e).__name__ + ": " + str(e))[:120]
+    if doc is None:
         return [], []
     posts, pics = [], []
     for item in doc.find_class("timeline-item")[:n]:
@@ -247,7 +273,7 @@ def xcancel_search(q, n=20):
         for img in item.iter("img"):
             src = img.get("src") or ""
             if "/pic/" in src:
-                pics.append({"title": body[:120], "link": link, "thumb": "https://xcancel.com" + src if src.startswith("/") else src,
+                pics.append({"title": body[:120], "link": link, "thumb": base + src if src.startswith("/") else src,
                              "image": "", "source": "X @" + user, "sotwe": sotwe_of(link)})
     return posts, pics
 
@@ -624,23 +650,281 @@ def firecrawl_search(q, kind, n=20):
         return []
 
 
+DOWN = {}   # service -> time it can be tried again (out of credits, rate-limited or broken)
+
+
+def usable(name):
+    return DOWN.get(name, 0) < time.time()
+
+
+def mark_down(name, why, minutes=10):
+    """Skip a service for a while after it fails, so searches don't wait on it again and again."""
+    DOWN[name] = time.time() + minutes * 60
+    DIAG[name] = (str(why)[:140] + f" (skipped for {minutes} min)")
+
+
+def check_status(name, r):
+    if r.status_code in (401, 402, 403, 429) or r.status_code >= 500:
+        mark_down(name, f"status {r.status_code}", 60 if r.status_code in (401, 402) else 10)
+        return False
+    return r.status_code < 400
+
+
+def find_items(obj, depth=0):
+    """Finds the biggest list of results (dicts with a link) anywhere in a JSON answer, whatever the service calls it."""
+    best = []
+    if depth > 5:
+        return best
+    if isinstance(obj, list):
+        if obj and all(isinstance(x, dict) for x in obj[:5]) and any(any(k in x for k in ("url", "link", "image", "original", "source_url", "image_url")) for x in obj[:5]):
+            best = obj
+        for x in obj[:40]:
+            sub = find_items(x, depth + 1)
+            if len(sub) > len(best):
+                best = sub
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            sub = find_items(v, depth + 1)
+            if len(sub) > len(best):
+                best = sub
+    return best
+
+
+def first_str(d, *keys):
+    for k in keys:
+        v = d.get(k)
+        if isinstance(v, dict):
+            v = v.get("link") or v.get("url") or ""
+        if isinstance(v, str) and v:
+            return v
+    return ""
+
+
+def norm_hits(lst, n=10):
+    out = []
+    for x in lst[:n * 2]:
+        link = https(first_str(x, "url", "link", "source_url", "page_url", "source"))
+        if link:
+            out.append({"title": first_str(x, "title", "name")[:160], "link": link, "text": first_str(x, "snippet", "description", "content", "summary")[:240],
+                        "thumb": https(first_str(x, "thumbnail", "thumbnail_url", "image", "image_url"))})
+    return out[:n]
+
+
+def norm_images(lst, q, engine, n=30):
+    out = []
+    for x in lst[:n * 2]:
+        img = https(first_str(x, "original", "image_url", "image", "url", "link"))
+        if img:
+            out.append({"title": first_str(x, "title", "name")[:160] or q, "image": img, "thumb": https(first_str(x, "thumbnail", "thumbnail_url")) or img,
+                        "link": https(first_str(x, "source_url", "page_url", "link", "source", "url")) or img, "source": "", "query": q, "engine": engine})
+    return out[:n]
+
+
+def langsearch_search(q, n=10):
+    """LangSearch: free web search API."""
+    if not LANGSEARCH_KEY or not usable("langsearch"):
+        return []
+    try:
+        r = httpx.post("https://api.langsearch.com/v1/web-search", headers={"Authorization": "Bearer " + LANGSEARCH_KEY},
+                       json={"query": q, "count": min(n, 10), "summary": False, "freshness": "noLimit"}, timeout=20)
+        return norm_hits(find_items(r.json()), n) if check_status("langsearch", r) else []
+    except Exception as e:
+        mark_down("langsearch", e, 5)
+        return []
+
+
+def crawl4ai_search(q, n=10):
+    if not CRAWL4AI_KEY or not usable("crawl4ai"):
+        return []
+    try:
+        r = httpx.get("https://gate.crawl4ai.com/search", params={"q": q[:500]}, headers={"Authorization": "Bearer " + CRAWL4AI_KEY}, timeout=25)
+        return norm_hits(find_items(r.json()), n) if check_status("crawl4ai", r) else []
+    except Exception as e:
+        mark_down("crawl4ai", e, 5)
+        return []
+
+
+def ninja_get(path, params, timeout=30):
+    """OpenWeb Ninja: real-time Google/Bing search and Google Lens reverse image search."""
+    if not NINJA_KEY or not usable("openwebninja"):
+        return None
+    try:
+        r = httpx.get("https://api.openwebninja.com/" + path, params=params, headers={"x-api-key": NINJA_KEY}, timeout=timeout)
+        return r.json() if check_status("openwebninja", r) else None
+    except Exception as e:
+        mark_down("openwebninja", e, 5)
+        return None
+
+
+def scrapingbee_google(q, kind="classic"):
+    if not SCRAPINGBEE_KEY or not usable("scrapingbee"):
+        return None
+    try:
+        r = httpx.get("https://app.scrapingbee.com/api/v1/google", params={"api_key": SCRAPINGBEE_KEY, "search": q, "search_type": kind, "nb_results": 20}, timeout=40)
+        return r.json() if check_status("scrapingbee", r) else None
+    except Exception as e:
+        mark_down("scrapingbee", e, 5)
+        return None
+
+
+def render_any(url, wait=2500):
+    """Loads a page that builds its content with JavaScript. Tries each service until one gives back the page."""
+    steps = [("firecrawl", FIRECRAWL_KEY, lambda: firecrawl_render_sync(url, wait)),
+             ("jina", JINA_KEY, lambda: jina_render(url)),
+             ("crawl4ai", CRAWL4AI_KEY, lambda: _crawl4ai_render(url)),
+             ("scrapingbee", SCRAPINGBEE_KEY, lambda: _bee_render(url, wait)),
+             ("alterlab", ALTERLAB_KEY, lambda: _alterlab_render(url)),
+             ("brightdata", BRIGHTDATA_KEY, lambda: _brightdata_render(url))]
+    for name, key, fn in steps:
+        if key and usable(name):
+            html = fn() or ""
+            if len(html) > 500:
+                return html
+    return ""
+
+
+def _crawl4ai_render(url):
+    try:
+        r = httpx.post("https://gate.crawl4ai.com/scrape", headers={"Authorization": "Bearer " + CRAWL4AI_KEY}, json={"url": url, "format": "html"}, timeout=60)
+        return (r.json() or {}).get("html", "") if check_status("crawl4ai", r) else ""
+    except Exception as e:
+        mark_down("crawl4ai", e, 5)
+        return ""
+
+
+def _bee_render(url, wait):
+    try:
+        r = httpx.get("https://app.scrapingbee.com/api/v1/", params={"api_key": SCRAPINGBEE_KEY, "url": url, "render_js": "true", "wait": wait}, timeout=70)
+        return r.text if check_status("scrapingbee", r) else ""
+    except Exception as e:
+        mark_down("scrapingbee", e, 5)
+        return ""
+
+
+def _alterlab_render(url):
+    try:
+        r = httpx.post("https://api.alterlab.io/api/v1/scrape", headers={"X-API-Key": ALTERLAB_KEY}, json={"url": url, "formats": ["html"]}, timeout=70)
+        if not check_status("alterlab", r):
+            return ""
+        d = r.json()
+        d = d.get("data", d) if isinstance(d, dict) else {}
+        c = d.get("content")
+        return d.get("html") or (c.get("html") if isinstance(c, dict) else c) or d.get("text") or ""
+    except Exception as e:
+        mark_down("alterlab", e, 5)
+        return ""
+
+
+def _brightdata_render(url):
+    try:
+        r = httpx.post("https://api.brightdata.com/request", headers={"Authorization": "Bearer " + BRIGHTDATA_KEY},
+                       json={"zone": BRIGHTDATA_ZONE, "url": url, "format": "raw"}, timeout=70)
+        return r.text if check_status("brightdata", r) else ""
+    except Exception as e:
+        mark_down("brightdata", e, 5)
+        return ""
+
+
+def site_of(q):
+    m = re.search(r"site:([\w.-]+)", q)
+    return (m.group(1) if m else ""), re.sub(r"site:[\w.-]+(\s+OR\s+site:[\w.-]+)*", "", q).strip()
+
+
+def exa_search(q, n=10):
+    """Exa: AI web search; very good at 'pages like this' and searching inside one site."""
+    if not EXA_KEY:
+        return []
+    dom, words = site_of(q)
+    body = {"query": words or q, "numResults": min(n, 25), "type": "auto"}
+    if dom:
+        body["includeDomains"] = [dom]
+    try:
+        r = httpx.post("https://api.exa.ai/search", headers={"x-api-key": EXA_KEY}, json=body, timeout=20)
+        return [{"title": str(x.get("title") or "")[:160], "link": https(x.get("url")), "text": str(x.get("text") or x.get("summary") or "")[:240],
+                 "thumb": https(x.get("image") or "")} for x in (r.json().get("results") or []) if https(x.get("url"))]
+    except Exception as e:
+        DIAG["exa"] = str(e)[:150]
+        return []
+
+
+def tavily_search(q, n=10, images=False):
+    """Tavily: web search for AI apps; can also return images for a query."""
+    if not TAVILY_KEY:
+        return [], []
+    dom, words = site_of(q)
+    body = {"query": words or q, "max_results": min(n, 20), "include_images": images, "search_depth": "basic"}
+    if dom:
+        body["include_domains"] = [dom]
+    try:
+        r = httpx.post("https://api.tavily.com/search", headers={"Authorization": "Bearer " + TAVILY_KEY}, json=body, timeout=25)
+        d = r.json()
+        res = [{"title": str(x.get("title") or "")[:160], "link": https(x.get("url")), "text": str(x.get("content") or "")[:240]} for x in (d.get("results") or [])]
+        imgs = [(x if isinstance(x, str) else x.get("url", "")) for x in (d.get("images") or [])]
+        return [x for x in res if x["link"]], [https(i) for i in imgs if https(i)]
+    except Exception as e:
+        DIAG["tavily"] = str(e)[:150]
+        return [], []
+
+
+def searchapi_get(params):
+    """SearchAPI.io: like SerpApi (Google, Google Lens, Videos, Yandex, Bing), separate free credits."""
+    if not SEARCHAPI_KEY:
+        return {}
+    try:
+        r = httpx.get("https://www.searchapi.io/api/v1/search", params={**params, "api_key": SEARCHAPI_KEY}, timeout=30)
+        d = r.json()
+        if d.get("error"):
+            DIAG["searchapi"] = str(d.get("error"))[:150]
+            return {}
+        return d
+    except Exception as e:
+        DIAG["searchapi"] = str(e)[:150]
+        return {}
+
+
+def jina_render(url):
+    """Jina Reader: loads a page in a browser and returns its HTML (backup for Firecrawl)."""
+    if not JINA_KEY:
+        return ""
+    try:
+        r = httpx.get("https://r.jina.ai/" + url, headers={"Authorization": "Bearer " + JINA_KEY, "X-Return-Format": "html"}, timeout=45)
+        return r.text if r.status_code == 200 else ""
+    except Exception as e:
+        DIAG["jina"] = str(e)[:150]
+        return ""
+
+
 def ddgs_images(q, n=30):
     out = []
-    for backend in ("bing", "duckduckgo"):
+    for backend in ("duckduckgo", "bing"):
         try:
-            for r in DDGS(timeout=8).images(q, safesearch="off", max_results=n, backend=backend):
+            for r in DDGS(timeout=8).images(q, safesearch="off", max_results=(n * 2 if backend == "bing" else n), backend=backend):
                 out.append({"title": str(r.get("title", ""))[:160], "image": https(r.get("image")), "thumb": https(r.get("thumbnail")),
                             "link": https(r.get("url")), "source": str(r.get("source", ""))[:60], "query": q,
                             "engine": "Bing" if backend == "bing" else "DuckDuckGo"})
         except Exception as e:
             DIAG["images_" + backend] = (type(e).__name__ + ": " + str(e))[:150]
             continue
-    if not out:   # free search blocked: Firecrawl first
+    if not out and TAVILY_KEY:   # free search blocked: Tavily images first
+        _, imgs = tavily_search(q, 10, images=True)
+        out += [{"title": q, "image": i, "thumb": i, "link": i, "source": "", "query": q, "engine": "Tavily"} for i in imgs]
+    if not out:   # then Firecrawl
         for r in firecrawl_search(q, "images", min(n, 20)):
             img = https(r.get("imageUrl") or r.get("image") or r.get("url"))
             out.append({"title": str(r.get("title", ""))[:160], "image": img, "thumb": img,
                         "link": https(r.get("url") or r.get("source")), "source": "", "query": q, "engine": "Firecrawl"})
-    if not out:   # then Google Images through SerpApi (1 search)
+    if not out and NINJA_KEY:   # then Bing Images through OpenWeb Ninja (SafeSearch off)
+        out = norm_images(find_items(ninja_get("realtime-bing-search-data/images", {"q": q, "safe_search": "off"}) or {}), q, "Bing", n)
+    if not out and SCRAPINGBEE_KEY:   # then Google Images through ScrapingBee
+        out = norm_images(find_items(scrapingbee_google(q, "images") or {}), q, "Google", n)
+    if not out and SEARCHAPI_KEY:   # then Google Images through SearchAPI.io
+        d = searchapi_get({"engine": "google_images", "q": q, "safe": "off"})
+        for r in (d.get("images") or d.get("images_results") or [])[:n]:
+            orig = r.get("original") if isinstance(r.get("original"), str) else (r.get("original") or {}).get("link", "")
+            src = r.get("source") if isinstance(r.get("source"), str) else (r.get("source") or {}).get("link", "")
+            out.append({"title": str(r.get("title", ""))[:160], "image": https(orig), "thumb": https(r.get("thumbnail") or orig), "link": https(src or r.get("link") or orig),
+                        "source": "", "query": q, "engine": "Google"})
+    if not out:   # last resort: Google Images through SerpApi (1 search)
         d = serp_sync({"engine": "google_images", "q": q, "safe": "off"})
         for r in (d.get("images_results") or [])[:n]:
             out.append({"title": str(r.get("title", ""))[:160], "image": https(r.get("original")), "thumb": https(r.get("thumbnail")),
@@ -655,9 +939,25 @@ def ddgs_text(q, n=10):
                for r in DDGS(timeout=8).text(q, safesearch="off", max_results=n)]
     except Exception as e:
         DIAG["text"] = (type(e).__name__ + ": " + str(e))[:150]
-    if not out:   # free search blocked: Firecrawl first
+    if not out:   # free search blocked: Exa, then Tavily, then Firecrawl
+        out = exa_search(q, n)
+    if not out:
+        out, _ = tavily_search(q, n)
+    if not out:
+        out = langsearch_search(q, n)
+    if not out:
+        out = crawl4ai_search(q, n)
+    if not out:
         out = [{"title": str(r.get("title", ""))[:160], "link": https(r.get("url")), "text": str(r.get("description", ""))[:240]}
                for r in firecrawl_search(q, "web", n)]
+        out = [o for o in out if o["link"]]
+    if not out and NINJA_KEY:
+        out = norm_hits(find_items(ninja_get("realtime-serp-data/web/search", {"q": q, "num": n}) or {}), n)
+    if not out and SCRAPINGBEE_KEY:
+        out = norm_hits(find_items(scrapingbee_google(q) or {}), n)
+    if not out and SEARCHAPI_KEY:
+        d = searchapi_get({"engine": "google", "q": q, "safe": "off", "num": n})
+        out = [{"title": str(r.get("title", ""))[:160], "link": https(r.get("link")), "text": str(r.get("snippet", ""))[:240]} for r in (d.get("organic_results") or [])[:n]]
         out = [o for o in out if o["link"]]
     if not out:   # then Google through SerpApi (1 search)
         d = serp_sync({"engine": "google", "q": q, "safe": "off", "num": n})
@@ -676,12 +976,16 @@ async def diag():
             DIAG["diag"] = (type(e).__name__ + ": " + str(e))[:150]
             return -1, -1
     t, i = await asyncio.to_thread(test)
-    v = await asyncio.to_thread(lambda: (len(ddgs_videos_raw("cats", 5)), len(youtube_direct("cats", 5)), len(bing_videos("cats", 5)), len(dailymotion_videos("cats", 5))))
+    v = await asyncio.to_thread(lambda: (len(yandex_videos_direct("cats", 5)), len(bing_videos("cats", 5)), len(vk_videos("cats", 5)), 0))
     rm = await asyncio.to_thread(lambda: len(reddit_media("cats", 10)[0]))
     xc = await asyncio.to_thread(lambda: len(xcancel_search("cats", 5)[0]))
-    return {"videos_duckduckgo": v[0], "videos_youtube_direct": v[1], "videos_bing": v[2], "videos_dailymotion": v[3], "reddit_api_media": rm, "reddit_api_set": bool(REDDIT_ID and REDDIT_SECRET),
+    return {"videos_yandex": v[0], "videos_bing": v[1], "videos_vk": v[2], "videos_google": "uses SerpApi (1 search each time)" if SERP_KEY else "needs SERPAPI_KEY", "reddit_api_media": rm, "reddit_api_set": bool(REDDIT_ID and REDDIT_SECRET), "redditapis_key_set": bool(REDDITAPIS_KEY),
             "xcancel_posts": xc, "free_text_results": t, "free_image_results": i, "openrouter_key_set": bool(OPENROUTER_KEY),
-            "groq_key_set": bool(GROQ_KEY), "firecrawl_key_set": bool(FIRECRAWL_KEY), "last_errors": DIAG, "serpapi_key_set": bool(SERP_KEY), "gemini_key_set": bool(GEMINI_KEY)}
+            "groq_key_set": bool(GROQ_KEY), "firecrawl_key_set": bool(FIRECRAWL_KEY), "exa_key_set": bool(EXA_KEY),
+            "tavily_key_set": bool(TAVILY_KEY), "jina_key_set": bool(JINA_KEY), "searchapi_key_set": bool(SEARCHAPI_KEY),
+            "langsearch_key_set": bool(LANGSEARCH_KEY), "crawl4ai_key_set": bool(CRAWL4AI_KEY), "scrapingbee_key_set": bool(SCRAPINGBEE_KEY),
+            "alterlab_key_set": bool(ALTERLAB_KEY), "brightdata_key_set": bool(BRIGHTDATA_KEY), "openwebninja_key_set": bool(NINJA_KEY),
+            "paused_services": {k: int(v - time.time()) for k, v in DOWN.items() if v > time.time()}, "last_errors": DIAG, "serpapi_key_set": bool(SERP_KEY), "gemini_key_set": bool(GEMINI_KEY)}
 
 
 @app.post("/theme")
@@ -709,16 +1013,39 @@ async def theme(req: Request):
             plan = {"description": q, "queries": [q] if q else []}
         queries = [str(x)[:120] for x in (plan.get("queries") or [])][:5] or ([q] if q else [])
         tasks = [asyncio.to_thread(ddgs_images, x, 30) for x in queries[:4]]
-        yandex_task = serp_get(http, {"engine": "yandex_images", "text": queries[0]}) if SERP_KEY and queries else None
-        got = await asyncio.gather(*tasks, *([yandex_task] if yandex_task else []), return_exceptions=True)
-    pool = []
+        extra = []
+        fc_res = await asyncio.to_thread(firecrawl_search, queries[0], "images", 30) if (queries and FIRECRAWL_KEY) else []
+        if SERP_KEY and queries and not fc_res:     # SerpApi only when Firecrawl gave nothing
+            extra += [serp_get(http, {"engine": "yandex_images", "text": queries[0]}),
+                      serp_get(http, {"engine": "google_images", "q": queries[0], "safe": "off"})]
+        fc_task = None
+        got = await asyncio.gather(*tasks, *extra, return_exceptions=True)
+        got = list(got) + [fc_res]
+        fc_task = bool(fc_res)
+    by_engine = defaultdict(list)
     for g in got[:len(tasks)]:
         if not isinstance(g, Exception):
-            pool += g
-    if yandex_task and not isinstance(got[-1], Exception):
-        for x in (got[-1].get("images_results") or [])[:30]:
-            pool.append({"title": str(x.get("title", ""))[:160], "image": https(x.get("original")), "thumb": https(x.get("thumbnail")),
-                         "link": https(x.get("link")), "source": "Yandex", "query": queries[0]})
+            for r in g:
+                by_engine[r.get("engine", "Search")].append(r)
+    if extra:
+        for label, res in (("Yandex", got[len(tasks)]), ("Google", got[len(tasks) + 1])):
+            if not isinstance(res, Exception):
+                for x in (res.get("images_results") or [])[:30]:
+                    by_engine[label].append({"title": str(x.get("title", ""))[:160], "image": https(x.get("original")), "thumb": https(x.get("thumbnail")),
+                                             "link": https(x.get("link")), "source": str(x.get("source", ""))[:60] or label, "engine": label, "query": queries[0]})
+    if fc_task and not isinstance(got[-1], Exception):
+        for r in got[-1] or []:
+            img = https(r.get("imageUrl") or r.get("image") or r.get("url"))
+            by_engine["Firecrawl"].append({"title": str(r.get("title", ""))[:160], "image": img, "thumb": img, "link": https(r.get("url")),
+                                           "source": "", "engine": "Firecrawl", "query": queries[0]})
+    # take turns between engines, Bing last, so one engine never fills the top
+    first = ("Google", "Yandex", "DuckDuckGo", "Firecrawl")
+    order = [x for x in first if x in by_engine] + [x for x in by_engine if x not in first and x != "Bing"] + (["Bing"] if "Bing" in by_engine else [])
+    pool = []
+    for i in range(60):
+        for x in order:
+            if i < len(by_engine[x]):
+                pool.append(by_engine[x][i])
     if not queries and imgs:   # AI unavailable: fall back to Yandex/Bing look-alikes of each image
         found = await asyncio.gather(*(run(k, parse_image(d)[0], {}) for d in imgs[:2] for k in ("yandex", "bing")))
         for _, res in found:
@@ -729,7 +1056,7 @@ async def theme(req: Request):
         k = r["image"] or r["link"]
         if not k or not (r["thumb"] or r["image"]):
             continue
-        score[k] = score.get(k, 0) + 1 + 1 / (rank + 1)
+        score[k] = score.get(k, 0) + 1 + 1 / (rank + 1) - (0.3 if r.get("engine") == "Bing" else 0)
         seen.setdefault(k, r)
     best = sorted(seen, key=lambda k: -score[k])[:80]
     ordered = [seen[k] for k in best]
@@ -891,8 +1218,8 @@ async def fetch_one_page(http, name, url):
         return {"name": name, "error": type(e).__name__, "results": []}
     res = parse_results(name, text, str(r.url))
     res["next"] = next_page(text, str(r.url))
-    if not res["results"] and FIRECRAWL_KEY:   # page builds its results with JavaScript: let Firecrawl render it
-        rendered = await firecrawl_render(url)
+    if not res["results"] and any((FIRECRAWL_KEY, JINA_KEY, CRAWL4AI_KEY, SCRAPINGBEE_KEY, ALTERLAB_KEY, BRIGHTDATA_KEY)):   # page builds its results with JavaScript: load it in a browser service
+        rendered = await asyncio.to_thread(render_any, url)
         if rendered:
             res = parse_results(name, rendered, url)
             res["next"] = next_page(rendered, url)
@@ -1016,6 +1343,8 @@ async def my_sites(req: Request):
             res += [{**x, "source": name} for x in (r.get("exact") or []) + (r.get("similar") or [])]
         if want_q and kind == "reddit":
             media, _ = await asyncio.to_thread(reddit_media, want_q, 50)
+            if not media:
+                media, _ = await asyncio.to_thread(redlib_search, want_q, 50)
             res += [{"title": m["title"], "thumb": m["thumb"], "link": m["link"], "source": name + " · " + m["sub"]} for m in media]
         if want_q and not (kind == "reddit" and res):
             pics = await asyncio.to_thread(ddgs_images, f"site:{site} {want_q}", 30)
@@ -1190,20 +1519,157 @@ def dailymotion_videos(q, n=8):
         return []
 
 
-def ddgs_videos(q, n=12):
-    """Videos from several places at once, mixed so no single site dominates."""
+def serp_videos(engine, q, n=12):
+    """The first results of Google's / Yandex's own Video tab (through SerpApi, 1 search each)."""
+    params = {"engine": engine, "safe": "off"}
+    params["text" if engine == "yandex_videos" else "q"] = q
+    d = serp_sync(params)
+    rows = d.get("video_results") or d.get("videos_results") or []
+    out = []
+    for v in rows[:n]:
+        th = v.get("thumbnail")
+        th = th.get("static") if isinstance(th, dict) else th
+        link = https(v.get("link") or v.get("url"))
+        if link:
+            out.append({"title": str(v.get("title", ""))[:160], "link": link, "thumb": https(th or ""), "duration": str(v.get("duration", ""))[:12],
+                        "publisher": (urlparse(link).hostname or "").replace("www.", ""), "published": str(v.get("date", ""))[:20], "query": q,
+                        "from": "Google Videos" if engine == "google_videos" else "Yandex Video"})
+    return out
+
+
+def yandex_videos_direct(q, n=12):
+    """Yandex's own Video tab, read directly (free). Yandex sometimes answers with a captcha; then it is skipped."""
+    try:
+        r = httpx.get("https://yandex.com/video/search", params={"text": q, "family": "no"}, headers=UA, timeout=12, follow_redirects=True)
+        if "captcha" in str(r.url) or r.status_code != 200:
+            DIAG["yandex_videos"] = f"status {r.status_code}{' captcha' if 'captcha' in str(r.url) else ''}"
+            return []
+        out, seen = [], set()
+        for m in re.finditer(r'"(?:url|videoUrl|clipUrl)":"(https?:[^"]+)"[^{}]{0,800}?"title":"((?:[^"\\]|\\.)*)"', r.text):
+            link = json.loads('"' + m.group(1) + '"')
+            if link in seen or "yandex." in link:
+                continue
+            seen.add(link)
+            chunk = r.text[max(0, m.start() - 1500):m.end() + 1500]
+            th = re.search(r'"(?:thumb|thumbnail|previewUrl|image)":"((?:https?:)?//[^"]+)"', chunk)
+            du = re.search(r'"duration(?:Text)?":"?([0-9:]+)', chunk)
+            out.append({"title": json.loads('"' + m.group(2) + '"')[:160], "link": link, "thumb": https(("https:" + th.group(1)) if th and th.group(1).startswith("//") else (th.group(1) if th else "")),
+                        "duration": du.group(1) if du else "", "publisher": (urlparse(link).hostname or "").replace("www.", ""), "published": "", "query": q, "from": "Yandex Video"})
+            if len(out) >= n:
+                break
+        if not out:
+            DIAG["yandex_videos"] = "no videos parsed"
+        return out
+    except Exception as e:
+        DIAG["yandex_videos"] = (type(e).__name__ + ": " + str(e))[:150]
+        return []
+
+
+def firecrawl_render_sync(url, wait=2500):
+    if not FIRECRAWL_KEY:
+        return ""
+    try:
+        r = httpx.post("https://api.firecrawl.dev/v2/scrape", headers={"Authorization": "Bearer " + FIRECRAWL_KEY},
+                       json={"url": url, "formats": ["rawHtml"], "waitFor": wait, "onlyMainContent": False}, timeout=60)
+        d = (r.json() or {}).get("data") or {}
+        return d.get("rawHtml") or d.get("html") or ""
+    except Exception as e:
+        DIAG["firecrawl_render"] = str(e)[:150]
+        return ""
+
+
+def google_videos_firecrawl(q, n=12):
+    """Google's Videos tab, loaded through Firecrawl (1 Firecrawl credit)."""
+    page = render_any("https://www.google.com/search?" + httpx.QueryParams({"q": q, "tbm": "vid", "safe": "off", "hl": "en", "num": 20}).__str__())
+    if not page:
+        return []
+    try:
+        doc = lxml_html.fromstring(page)
+    except Exception:
+        return []
+    out, seen = [], set()
+    for h3 in doc.iter("h3"):
+        a_el = next((x for x in h3.iterancestors("a")), None)
+        if a_el is None:
+            continue
+        link = a_el.get("href") or ""
+        if link.startswith("/url?"):
+            link = dict(httpx.QueryParams(link.split("?", 1)[1])).get("q", "")
+        link = https(link)
+        if not link or "google." in link or link in seen:
+            continue
+        seen.add(link)
+        box = next((x for x in a_el.iterancestors() if len(x.text_content()) > len(h3.text_content()) + 4), a_el)
+        img = next((i.get("src") for i in box.iter("img") if (i.get("src") or "").startswith(("data:image", "https://"))), "")
+        dur = re.search(r"\b(\d{1,2}:\d{2}(?::\d{2})?)\b", box.text_content())
+        out.append({"title": h3.text_content().strip()[:160], "link": link, "thumb": thumb_ok(img), "duration": dur.group(1) if dur else "",
+                    "publisher": (urlparse(link).hostname or "").replace("www.", ""), "published": "", "query": q, "from": "Google Videos"})
+        if len(out) >= n:
+            break
+    if not out:
+        DIAG["google_videos_firecrawl"] = "no videos parsed"
+    return out
+
+
+def yandex_videos_firecrawl(q, n=12):
+    """Yandex's Video tab loaded through Firecrawl when the direct read gets a captcha (1 Firecrawl credit)."""
+    page = render_any("https://yandex.com/video/search?" + str(httpx.QueryParams({"text": q, "family": "no"})))
+    return parse_yandex_videos(page, q, n) if page else []
+
+
+def parse_yandex_videos(text, q, n):
+    out, seen = [], set()
+    for m in re.finditer(r'"(?:url|videoUrl|clipUrl)":"(https?:[^"]+)"[^{}]{0,800}?"title":"((?:[^"\\]|\\.)*)"', text):
+        try:
+            link = json.loads('"' + m.group(1) + '"')
+            title = json.loads('"' + m.group(2) + '"')
+        except Exception:
+            continue
+        if link in seen or "yandex." in link:
+            continue
+        seen.add(link)
+        chunk = text[max(0, m.start() - 1500):m.end() + 1500]
+        th = re.search(r'"(?:thumb|thumbnail|previewUrl|image)":"((?:https?:)?//[^"]+)"', chunk)
+        du = re.search(r'"duration(?:Text)?":"?([0-9:]+)', chunk)
+        out.append({"title": title[:160], "link": link, "thumb": https(("https:" + th.group(1)) if th and th.group(1).startswith("//") else (th.group(1) if th else "")),
+                    "duration": du.group(1) if du else "", "publisher": (urlparse(link).hostname or "").replace("www.", ""), "published": "", "query": q, "from": "Yandex Video"})
+        if len(out) >= n:
+            break
+    return out
+
+
+def vk_videos(q, n=8):
+    """VK videos, found through Bing's video tab limited to VK."""
+    return [{**v, "from": "VK (via Bing Video)"} for v in bing_videos(f"site:vkvideo.ru OR site:vk.com {q}", n) if "vk" in v["link"]]
+
+
+def ddgs_videos(q, n=12, use_serp=True):
+    """The first videos each engine's own Video tab shows (Google, Yandex, Bing) plus VK, mixed in that order."""
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(4) as ex:
-        jobs = [ex.submit(f, q, n) for f in (ddgs_videos_raw, bing_videos, youtube_direct, dailymotion_videos)]
-        lists = [j.result() for j in jobs]
-    lists[0] = [{**v, "from": v.get("from", "DuckDuckGo")} for v in lists[0]]
-    lists[2] = [{**v, "from": "YouTube"} for v in lists[2]]
+        g = ex.submit(google_videos_firecrawl, q, n) if (FIRECRAWL_KEY and use_serp) else None
+        y = ex.submit(yandex_videos_direct, q, n)
+        b = ex.submit(bing_videos, q, n)
+        v = ex.submit(vk_videos, q, 8)
+        google, yandex, bing, vk = (g.result() if g else []), y.result(), b.result(), v.result()
+    if not yandex and FIRECRAWL_KEY and use_serp:
+        yandex = yandex_videos_firecrawl(q, n)
+    if not google and SEARCHAPI_KEY and use_serp:
+        d = searchapi_get({"engine": "google_videos", "q": q, "safe": "off"})
+        google = [{"title": str(v.get("title", ""))[:160], "link": https(v.get("link")), "thumb": https(v.get("thumbnail") if isinstance(v.get("thumbnail"), str) else ""),
+                   "duration": str(v.get("length") or v.get("duration") or "")[:12], "publisher": (urlparse(str(v.get("link", ""))).hostname or "").replace("www.", ""),
+                   "published": str(v.get("date", ""))[:20], "query": q, "from": "Google Videos"} for v in (d.get("videos") or d.get("video_results") or [])[:n] if https(v.get("link"))]
+    if not google and SERP_KEY and use_serp:      # last resort only
+        google = serp_videos("google_videos", q, n)
+    if not yandex and SERP_KEY and use_serp:
+        yandex = serp_videos("yandex_videos", q, n)
+    lists = [google, yandex, bing, vk]
     out, seen = [], set()
     for i in range(n):
         for L in lists:
             if i < len(L) and L[i]["link"] not in seen:
                 seen.add(L[i]["link"]); out.append(L[i])
-    return out or youtube_fallback(q, n)
+    return out
 
 
 def ddgs_videos_raw(q, n=12):
@@ -1222,7 +1688,8 @@ def ddgs_videos_raw(q, n=12):
 
 
 async def videos_for(queries, per=12, total=30):
-    got = await asyncio.gather(*(asyncio.to_thread(ddgs_videos, q, per) for q in [q for q in queries if q][:3]))
+    qs = [q for q in queries if q][:3]
+    got = await asyncio.gather(*(asyncio.to_thread(ddgs_videos, q, per, i == 0) for i, q in enumerate(qs)))   # paid Google/Yandex video tab only for the first search words
     seen, out = set(), []
     for i in range(per):                       # take turns between queries
         for g in got:
@@ -1310,6 +1777,8 @@ def reddit_media(q, n=50):
         prev = ((p.get("preview") or {}).get("images") or [{}])[0]
         res = prev.get("resolutions") or []
         thumb = (res[min(2, len(res) - 1)]["url"] if res else (prev.get("source") or {}).get("url", "")) or ""
+        if not thumb and str(p.get("thumbnail", "")).startswith("http"):
+            thumb = p["thumbnail"]
         if not thumb and p.get("is_gallery"):
             meta = list((p.get("media_metadata") or {}).values())
             thumb = ((meta[0].get("p") or [{}])[-1].get("u", "")) if meta else ""
@@ -1328,6 +1797,74 @@ def reddit_posts(q, n=8):
     return out
 
 
+REDLIBS = [x.strip().rstrip("/") for x in os.environ.get("REDLIB_INSTANCES", "https://redlib.catsarch.com,https://safereddit.com,https://redlib.perennialte.ch,https://l.opnxng.com").split(",") if x.strip()]
+
+
+REDDITAPIS_KEY = os.environ.get("REDDITAPIS_KEY", "")
+
+
+def redditapis_search(q, n=50):
+    """Extensive search through redditapis.com (paid per call, about $0.0015 each): Reddit's media tab + posts tab."""
+    if not REDDITAPIS_KEY:
+        return [], [], "REDDITAPIS_KEY is not set in Render"
+    h = {"Authorization": "Bearer " + REDDITAPIS_KEY}
+    media, text, err = [], [], ""
+    try:
+        r = httpx.get("https://api.redditapis.com/api/reddit/search/media", params={"q": q, "kind": "all", "nsfw": "true", "limit": min(n, 100), "sort": "relevance"}, headers=h, timeout=30)
+        d = r.json() if r.status_code == 200 else {}
+        if r.status_code != 200:
+            err = f"media search answered {r.status_code}"
+        for p in d.get("posts", []):
+            thumb = p.get("thumbnail") or (p.get("media_url") if p.get("kind") == "image" else "")
+            media.append({"title": str(p.get("title", ""))[:160], "link": https(p.get("url")), "sub": "r/" + str(p.get("subreddit", "")),
+                          "text": f"{p.get('upvotes', 0)} upvotes · {p.get('comments', 0)} comments", "image": https(p.get("media_url") or ""),
+                          "thumb": https(thumb or ""), "video": bool(p.get("is_video")), "source": "r/" + str(p.get("subreddit", "")), "kind": p.get("kind", "")})
+        r = httpx.get("https://api.redditapis.com/api/reddit/search", params={"q": q, "nsfw": "true", "limit": 25, "sort": "relevance"}, headers=h, timeout=30)
+        d = r.json() if r.status_code == 200 else {}
+        if r.status_code != 200:
+            err = err or f"post search answered {r.status_code}"
+        for p in d.get("posts", []):
+            img = p.get("link_url") or ""
+            thumb = img if re.search(r"\.(jpe?g|png|gif|webp)(\?|$)", img) else ""
+            text.append({"title": str(p.get("title", ""))[:160], "link": https(p.get("url")), "sub": "r/" + str(p.get("subreddit", "")),
+                         "text": (str(p.get("text") or "")[:180] or f"{p.get('upvotes', 0)} upvotes · {p.get('comments', 0)} comments"),
+                         "thumb": https(thumb), "image": https(thumb), "video": bool(p.get("is_video")), "source": "r/" + str(p.get("subreddit", ""))})
+    except Exception as e:
+        err = (type(e).__name__ + ": " + str(e))[:150]
+    DIAG["redditapis"] = err or "ok"
+    return media, text, err
+
+
+def redlib_search(q, n=30):
+    """Reddit posts with thumbnails from public Redlib viewers. Skips any that block automated visits."""
+    for inst in REDLIBS:
+        try:
+            r = httpx.get(inst + "/search", params={"q": q, "type": "link", "sort": "relevance"}, headers=UA, timeout=10, follow_redirects=True)
+            if r.status_code != 200 or 'class="post' not in r.text:
+                DIAG["redlib_" + inst.split("//")[-1]] = f"status {r.status_code}"
+                continue
+            doc = lxml_html.fromstring(r.text)
+        except Exception as e:
+            DIAG["redlib_" + inst.split("//")[-1]] = (type(e).__name__ + ": " + str(e))[:120]
+            continue
+        media, text = [], []
+        for post in doc.find_class("post")[:n]:
+            t = next(iter(post.find_class("post_title")), None)
+            a_el = None if t is None else next((x for x in t.iter("a") if "/comments/" in (x.get("href") or "")), None)
+            if a_el is None:
+                continue
+            path = a_el.get("href").split("?")[0]
+            sub = next(iter(post.find_class("post_subreddit")), None)
+            img = next((i.get("src") for i in post.iter("img") if "/preview/" in (i.get("src") or "") or "/thumb/" in (i.get("src") or "") or "/img/" in (i.get("src") or "")), "")
+            thumb = (inst + img) if img.startswith("/") else img
+            item = {"title": a_el.text_content().strip()[:160], "link": "https://www.reddit.com" + path, "sub": (sub.text_content().strip() if sub is not None else ""),
+                    "text": "", "image": https(thumb), "thumb": https(thumb), "video": bool(post.find_class("post_media_video")), "source": "Reddit"}
+            (media if item["thumb"] else text).append(item)
+        if media or text:
+            return media, text
+    return [], []
+
+
 @app.post("/reddit")
 async def reddit(req: Request):
     if (bad := gate(req)):
@@ -1341,9 +1878,19 @@ async def reddit(req: Request):
     qs = [str(x).strip()[:120] for x in ([body.get("q")] + list(body.get("queries") or [])) if x and str(x).strip()][:3]
     if not qs:
         return JSONResponse({"error": "Nothing to search"}, 400)
+    if body.get("extensive"):
+        if limited(client_ip(req), "redditapis", 30):
+            return JSONResponse({"error": "Too many extensive searches. Try again in an hour."}, 429)
+        media, rtext, err = await asyncio.to_thread(redditapis_search, qs[0], 60)
+        if not media and not rtext:
+            return JSONResponse({"error": "Extensive search found nothing" + (" (" + err + ")" if err else "")}, 502 if err else 200)
+        return {"posts": rtext[:25], "images": media[:60], "source": "extensive search (redditapis, 2 credits)"}
     media, rtext = await asyncio.to_thread(reddit_media, qs[0], 50)
     if media or rtext:   # Reddit's own search worked
         return {"posts": rtext[:20], "images": media[:40], "source": "Reddit search"}
+    media, rtext = await asyncio.to_thread(redlib_search, qs[0], 40)
+    if media or rtext:   # a Redlib viewer answered (Reddit's own results, with thumbnails)
+        return {"posts": rtext[:20], "images": media[:40], "source": "Reddit search (via Redlib)"}
     texts = await asyncio.gather(*(asyncio.to_thread(reddit_posts, q, 8) for q in qs))
     pics = await asyncio.to_thread(ddgs_images, f"site:reddit.com {qs[0]}", 20)
     seen, posts = set(), []
@@ -1421,3 +1968,212 @@ async def probe(req: Request):
         path, url, n = max(good, key=lambda g: g[2])
         out.update(template=root + path.format(q="{q}"), images=n)
     return out
+
+
+# ---------- Forums: search any forum with its own search (Discourse, Flarum, phpBB, XenForo, Invision, vBulletin, MyBB...) ----------
+VIDEO_HINT = re.compile(r"(vk\.com/video|vkvideo\.ru|youtube\.com|youtu\.be|vimeo\.com|\.mp4|\.webm|rutube|tiktok\.com|streamable|video)", re.I)
+
+
+def first_img(html_text, base):
+    try:
+        doc = lxml_html.fromstring(html_text or "<p></p>")
+    except Exception:
+        return ""
+    for img in doc.iter("img"):
+        src = img.get("src") or img.get("data-src") or ""
+        if src and not src.startswith("data:") and not BAD_IMG.search(src):
+            return https(urljoin(base, src))
+    return ""
+
+
+async def detect_forum(http, url):
+    """Work out which forum software a site runs, by looking at its pages and its public APIs."""
+    p = urlparse(url)
+    root = f"{p.scheme}://{p.netloc}"
+    path = p.path.rstrip("/")
+    sub = re.split(r"/(latest|top|new|c|t|d|tags?|u|search|categories|threads|forums?|topic|viewtopic|showthread|index\.php|.*\.php)(/|$)", path)[0] if path else ""
+    base = root + sub
+    for b in dict.fromkeys([base, root]):
+        try:
+            r = await http.get(b + "/site.json", headers=UA, follow_redirects=True)
+            if r.status_code == 200 and "categories" in r.text[:200000]:
+                return {"kind": "discourse", "base": b}
+        except Exception:
+            pass
+    try:
+        r = await http.get(base + "/api", headers=UA, follow_redirects=True)
+        if r.status_code == 200 and '"forums"' in r.text[:2000]:
+            return {"kind": "flarum", "base": base}
+    except Exception:
+        pass
+    try:
+        r = await http.get(url, headers=UA, follow_redirects=True)
+        t = r.text[:400000].lower()
+    except Exception:
+        t = ""
+    if "phpbb" in t or "viewforum.php" in t:
+        return {"kind": "phpbb", "base": base}
+    if "xenforo" in t or "data-xf-init" in t:
+        return {"kind": "xenforo", "base": base}
+    if "invisioncommunity" in t or "ipsapp" in t or "ips_" in t:
+        return {"kind": "invision", "base": base}
+    if "vbulletin" in t:
+        return {"kind": "vbulletin", "base": base}
+    if "mybb" in t:
+        return {"kind": "mybb", "base": base}
+    return {"kind": "generic", "base": base, "host": p.hostname.replace("www.", "")}
+
+
+def html_rows(text, base, title_cls, n=30):
+    """Pick thread/topic links out of a forum search results page."""
+    try:
+        doc = lxml_html.fromstring(text)
+    except Exception:
+        return []
+    out, seen = [], set()
+    els = doc.find_class(title_cls) if title_cls else []
+    for el in els:
+        a_el = el if el.tag == "a" else next(el.iter("a"), None)
+        if a_el is None or not a_el.get("href"):
+            continue
+        link = urljoin(base, a_el.get("href"))
+        if link in seen:
+            continue
+        seen.add(link)
+        anc = list(el.iterancestors())[:6]
+        row = next((x for x in anc if x.tag in ("li", "tr", "article")), None)
+        if row is None:
+            row = next((x for x in anc if len(x.text_content()) > len(a_el.text_content()) + 20), el)
+        snippet = re.sub(r"\s+", " ", row.text_content()).strip()[:240]
+        img = next((urljoin(base, i.get("src")) for i in row.iter("img") if i.get("src") and not BAD_IMG.search(i.get("src")) and not i.get("src").startswith("data:")), "")
+        out.append({"title": a_el.text_content().strip()[:160], "link": https(link) or link, "text": snippet, "thumb": https(img)})
+        if len(out) >= n:
+            break
+    return out
+
+
+async def forum_search(http, forum, q, tags):
+    kind, base = forum.get("kind", "generic"), forum.get("base", "")
+    if not public_host(base or "https://" + forum.get("host", "")):
+        return []
+    query = (q + " " + " ".join("tags:" + t for t in tags)).strip() if kind == "discourse" else (q + " " + " ".join(tags)).strip()
+    try:
+        if kind == "discourse":
+            r = await http.get(base + "/search.json", params={"q": query}, headers=UA)
+            d = r.json()
+            topics = {t["id"]: t for t in d.get("topics", [])}
+            out = []
+            for p in d.get("posts", [])[:40]:
+                t = topics.get(p.get("topic_id"), {})
+                out.append({"title": t.get("title") or p.get("blurb", "")[:80], "link": f"{base}/t/{t.get('slug', 'topic')}/{p.get('topic_id')}/{p.get('post_number', 1)}",
+                            "text": p.get("blurb", "")[:240], "thumb": https(t.get("image_url") or ""), "tags": [str(x.get("name", x)) if isinstance(x, dict) else str(x) for x in (t.get("tags") or [])]})
+            return out
+        if kind == "flarum":
+            r = await http.get(base + "/api/discussions", params={"filter[q]": query, "include": "firstPost,tags", "page[limit]": 30}, headers=UA)
+            d = r.json()
+            inc = {(x["type"], x["id"]): x for x in d.get("included", [])}
+            out = []
+            for disc in d.get("data", []):
+                at = disc.get("attributes", {})
+                fp = ((disc.get("relationships", {}).get("firstPost") or {}).get("data") or {})
+                html_c = (inc.get(("posts", fp.get("id")), {}).get("attributes", {}) or {}).get("contentHtml", "")
+                tg = [inc.get(("tags", t["id"]), {}).get("attributes", {}).get("name", "") for t in ((disc.get("relationships", {}).get("tags") or {}).get("data") or [])]
+                out.append({"title": at.get("title", ""), "link": f"{base}/d/{disc.get('id')}-{at.get('slug', '')}",
+                            "text": re.sub(r"<[^>]+>", " ", html_c)[:240], "thumb": first_img(html_c, base), "tags": [t for t in tg if t]})
+            return out
+        if kind == "phpbb":
+            r = await http.get(base + "/search.php", params={"keywords": query, "sr": "topics", "sf": "all"}, headers=UA, follow_redirects=True)
+            return html_rows(r.text, str(r.url), "topictitle")
+        if kind == "invision":
+            r = await http.get(base + "/search/", params={"q": query, "quick": 1}, headers=UA, follow_redirects=True)
+            rows = html_rows(r.text, str(r.url), "ipsStreamItem_title") or html_rows(r.text, str(r.url), "ipsContentWrapper")
+            return rows
+        if kind == "xenforo":   # normal search form: read its token, then submit, like a browser would
+            page = await http.get(base + "/search/", headers=UA, follow_redirects=True)
+            tok = re.search(r'name="_xfToken"\s+value="([^"]+)"', page.text)
+            r = await http.post(base + "/search/search", data={"keywords": query, "_xfToken": tok.group(1) if tok else "", "order": "relevance"},
+                                headers={**UA, "Referer": base + "/search/"}, follow_redirects=True)
+            return html_rows(r.text, str(r.url), "contentRow-title")
+        if kind == "vbulletin":
+            r = await http.get(base + "/search", params={"q": query, "searchJSON": json.dumps({"keywords": query})}, headers=UA, follow_redirects=True)
+            return html_rows(r.text, str(r.url), "topic-title") or html_rows(r.text, str(r.url), "title")
+        if kind == "mybb":
+            r = await http.post(base + "/search.php", data={"action": "do_search", "keywords": query, "postthread": 1, "showresults": "threads"}, headers=UA, follow_redirects=True)
+            return html_rows(r.text, str(r.url), "subject_old") or html_rows(r.text, str(r.url), "subject_new")
+    except Exception as e:
+        DIAG["forum_" + kind] = (type(e).__name__ + ": " + str(e))[:150]
+        return []
+    # unknown forum software: search engines, restricted to that forum
+    host = forum.get("host") or urlparse(base).hostname or ""
+    rows = await asyncio.to_thread(ddgs_text, f"site:{host} {query}", 20)
+    return [{"title": r["title"], "link": r["link"], "text": r["text"], "thumb": ""} for r in rows]
+
+
+@app.post("/forumprobe")
+async def forum_probe(req: Request):
+    if (bad := gate(req)):
+        return bad
+    if limited(client_ip(req), "forumprobe", 30):
+        return JSONResponse({"error": "Too many tries. Try again in an hour."}, 429)
+    try:
+        url = str((await req.json()).get("url", ""))[:500]
+    except Exception:
+        url = ""
+    if not url.startswith(("http://", "https://")) or not public_host(url):
+        return JSONResponse({"error": "Address not allowed"}, 400)
+    async with httpx.AsyncClient(timeout=12) as http:
+        return await detect_forum(http, url)
+
+
+@app.post("/forums")
+async def forums(req: Request):
+    if (bad := gate(req)):
+        return bad
+    if limited(client_ip(req), "forums", 40):
+        return JSONResponse({"error": "Too many searches. Try again in an hour."}, 429)
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    q = str(body.get("q", "")).strip()[:150]
+    tags = [re.sub(r"[^\w\- ]", "", str(t)).strip()[:40] for t in (body.get("tags") or [])][:5]
+    tags = [t for t in tags if t]
+    media = str(body.get("media", "all"))
+    forums_in = (body.get("forums") or [])[:8]
+    if not (q or tags) or not forums_in:
+        return JSONResponse({"error": "Add a forum and type keywords or tags"}, 400)
+    async with httpx.AsyncClient(timeout=15, limits=httpx.Limits(max_connections=8)) as http:
+        got = await asyncio.gather(*(forum_search(http, f, q, tags) for f in forums_in), return_exceptions=True)
+    out = []
+    for f, rows in zip(forums_in, got):
+        rows = [] if isinstance(rows, Exception) else rows
+        if media == "images":
+            rows = [r for r in rows if r.get("thumb")]
+        elif media == "videos":
+            rows = [r for r in rows if VIDEO_HINT.search(r.get("title", "") + " " + r.get("text", "") + " " + r.get("link", ""))]
+        if tags and f.get("kind") != "discourse":   # check tags in the text where the forum can't filter by tag
+            tagged = [r for r in rows if all(t.lower() in (r.get("title", "") + " " + r.get("text", "") + " " + " ".join(r.get("tags", []))).lower() for t in tags)]
+            rows = tagged or rows
+        out.append({"name": str(f.get("name", ""))[:60] or "Forum", "kind": f.get("kind", "generic"), "results": rows[:30],
+                    "error": "" if rows else "No matching posts (the forum may need you to log in to search, or block automated searches)"})
+    # best overall: take turns between forums; the AI orders them when it can
+    best, i = [], 0
+    while len(best) < 30 and any(i < len(f["results"]) for f in out):
+        for f in out:
+            if i < len(f["results"]):
+                best.append({**f["results"][i], "forum": f["name"]})
+        i += 1
+    if (GEMINI_KEY or OPENROUTER_KEY or GROQ_KEY) and len(best) > 3:
+        try:
+            listing = "\n".join(f"{n}. {b['title']} | {b.get('text', '')[:140]}" for n, b in enumerate(best, 1))
+            async with httpx.AsyncClient(timeout=30) as http:
+                txt = await gemini_raw(http, 'Rank forum search results by how well they match the user\'s keywords and tags. Reply ONLY JSON {"order":[numbers best first, only relevant ones]}',
+                                       f"Keywords: {q}\nTags: {', '.join(tags)}\nMedia: {media}\nResults:\n{listing}", 300)
+            m = re.search(r"\{[\s\S]*\}", txt)
+            order = [int(x) for x in (json.loads(m.group(0)).get("order") if m else []) if str(x).isdigit()]
+            ranked = [best[n - 1] for n in order if 1 <= n <= len(best)]
+            if ranked:
+                best = ranked + [b for b in best if b not in ranked]
+        except Exception:
+            pass
+    return {"best": best[:30], "forums": out}
