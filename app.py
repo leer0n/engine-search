@@ -498,7 +498,8 @@ def ddgs_images(q, n=30):
         try:
             for r in DDGS(timeout=8).images(q, safesearch="off", max_results=n, backend=backend):
                 out.append({"title": str(r.get("title", ""))[:160], "image": https(r.get("image")), "thumb": https(r.get("thumbnail")),
-                            "link": https(r.get("url")), "source": str(r.get("source", ""))[:60], "query": q})
+                            "link": https(r.get("url")), "source": str(r.get("source", ""))[:60], "query": q,
+                            "engine": "Bing" if backend == "bing" else "DuckDuckGo"})
         except Exception:
             continue
     return out
@@ -725,7 +726,7 @@ async def my_sites(req: Request):
         if not domain or not want_q:
             return {"name": name, "results": [], "error": "Type words to search this site"}
         pics = await asyncio.to_thread(ddgs_images, f"site:{domain} {want_q}", 30)
-        res = [{"title": p["title"], "thumb": p["thumb"] or p["image"], "link": p["link"] or p["image"], "source": name} for p in pics]
+        res = [{"title": p["title"], "thumb": p["thumb"] or p["image"], "link": p["link"] or p["image"], "source": name + " via " + p.get("engine", "search")} for p in pics]
         return {"name": name, "results": res[:30], "error": "" if res else "Bing and DuckDuckGo have no indexed images from this site for these words"}
 
     async with httpx.AsyncClient(timeout=12, limits=httpx.Limits(max_connections=8)) as http:
@@ -920,3 +921,36 @@ async def read_image_ai(req: Request):
     lst = lambda v: [str(s)[:150] for s in (v if isinstance(v, list) else [])][:8]
     return {"caption": str(d.get("caption", ""))[:800], "text": str(d.get("text", ""))[:1500],
             "handles": lst(d.get("handles")), "queries": lst(d.get("queries"))}
+
+
+PROBES = ["/search?q={q}", "/search/{q}", "/?s={q}", "/search?query={q}", "/explore?q={q}", "/search?search={q}",
+          "/search?term={q}", "/tags/{q}", "/tag/{q}", "/?q={q}", "/search/?q={q}", "/images?q={q}"]
+
+
+@app.post("/probe")
+async def probe(req: Request):
+    """Try common search addresses on a site; return the first that gives a real results page with pictures."""
+    if (bad := gate(req)):
+        return bad
+    if limited(client_ip(req), "probe", 30):
+        return JSONResponse({"error": "Too many tries. Try again in an hour."}, 429)
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    base = str(body.get("url", ""))[:500]
+    p = urlparse(base)
+    if p.scheme not in ("http", "https") or not p.hostname or not public_host(base):
+        return JSONResponse({"error": "Address not allowed"}, 400)
+    root = f"{p.scheme}://{p.netloc}"
+    async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=6)) as http:
+        async def try_one(path):
+            url = root + path.format(q="cats")
+            r = await fetch_site(http, "probe", url)
+            return path, url, len(r["results"])
+        got = await asyncio.gather(*(try_one(x) for x in PROBES), return_exceptions=True)
+    good = [g for g in got if not isinstance(g, Exception) and g[2] >= 4]
+    if not good:
+        return {"found": False}
+    path, url, n = max(good, key=lambda g: g[2])
+    return {"found": True, "template": root + path.format(q="{q}"), "images": n}
