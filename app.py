@@ -842,8 +842,26 @@ async def my_sites(req: Request):
 
     ref_img = str(body.get("ref") or "")
 
+    async def special(name, kind):
+        hosts = XHOSTS if kind == "x" else ("reddit.com", "redd.it")
+        site = "x.com" if kind == "x" else "reddit.com"
+        res = []
+        if ref_img and parse_image(ref_img)[0] is not None:
+            _, r = await run("x" if kind == "x" else "reddit", parse_image(ref_img)[0], {})
+            res += [{**x, "source": name} for x in (r.get("exact") or []) + (r.get("similar") or [])]
+        if want_q:
+            pics = await asyncio.to_thread(ddgs_images, f"site:{site} {want_q}", 30)
+            res += [{"title": p["title"], "thumb": p["thumb"] or p["image"], "link": p["link"], "source": name + " via " + p.get("engine", "search"),
+                     "sotwe": sotwe_of(p["link"]) if kind == "x" else ""} for p in pics if any(h in p["link"] + p["image"] for h in hosts)]
+            if kind == "x":
+                for t in await asyncio.to_thread(ddgs_text, f"site:sotwe.com {want_q}", 10):
+                    res.append({"title": t["title"], "thumb": "", "link": t["link"], "source": name + " (Sotwe page)"})
+        return {"name": name, "results": res[:60], "error": "" if res else "Nothing found"}
+
     def job(http, s):
         name = str(s.get("name", ""))[:60] or "Site"
+        if s.get("special") in ("x", "reddit"):
+            return special(name, s["special"])
         if s.get("upload"):
             return upload_site(http, name, s["upload"], ref_img)
         if s.get("via"):
@@ -921,7 +939,24 @@ async def ai_rank(items, want: str, ref_data_url: str = "", limit: int = 24):
 
 
 # ---------- Videos: video results (YouTube, Vimeo, Dailymotion and more) for any search ----------
+def youtube_fallback(q, n=12):
+    """If the video search is blocked, find YouTube links with a normal web search and build video cards."""
+    out, seen = [], set()
+    for r in ddgs_text(f"site:youtube.com {q}", n) + ddgs_text(f"{q} video", n):
+        m = re.search(r"(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})", r["link"])
+        if m and m.group(1) not in seen:
+            seen.add(m.group(1))
+            out.append({"title": re.sub(r"\s*-\s*YouTube$", "", r["title"])[:160], "link": "https://www.youtube.com/watch?v=" + m.group(1),
+                        "thumb": f"https://i.ytimg.com/vi/{m.group(1)}/hqdefault.jpg", "duration": "", "publisher": "YouTube", "published": "", "query": q})
+    return out[:n]
+
+
 def ddgs_videos(q, n=12):
+    vids = ddgs_videos_raw(q, n)
+    return vids or youtube_fallback(q, n)
+
+
+def ddgs_videos_raw(q, n=12):
     try:
         out = []
         for r in DDGS(timeout=8).videos(q, safesearch="off", max_results=n):
