@@ -206,16 +206,49 @@ async def reddit_engine(c, img, opts):
     similar = []
     if related:
         pics = await asyncio.to_thread(ddgs_images, f"site:reddit.com {related[0]}", 20)
-        similar = [{"title": p["title"], "link": p["link"], "thumb": p["thumb"] or p["image"], "source": "Reddit"} for p in pics if "redd" in p["link"] + p["image"]]
+        similar = [{"title": p["title"], "link": p["link"], "thumb": p["thumb"] or p["image"], "source": "Reddit via " + p.get("engine", "search")}
+                   for p in pics if "redd" in p["link"] + p["image"]]
     if all(isinstance(r, Exception) for r in found):
         raise found[0]
     return {"exact": exact, "similar": similar[:20],
             "note": "No Reddit posts with this image were found" if not exact else ""}
 
 
+XHOSTS = ("x.com", "twitter.com", "twimg.com", "sotwe.com", "xcancel.com", "nitter")
+
+
+def sotwe_of(link):
+    m = re.search(r"(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})(?:/status/(\d+))?", link)
+    return ("https://www.sotwe.com/" + m.group(1)) if m and m.group(1).lower() not in ("i", "search", "home", "hashtag") else ""
+
+
+async def x_engine(c, img, opts):
+    """X has no image search either: find where Yandex, Bing and Google saw this image on X, plus similar X pictures."""
+    found = await asyncio.gather(yandex(c, img, {}), bing(c, img, {}), google(c, img, opts), return_exceptions=True)
+    if all(isinstance(r, Exception) for r in found):
+        raise found[0]
+    exact, seen, related = [], set(), []
+    for res in found:
+        if isinstance(res, Exception):
+            continue
+        related += [r["title"] for r in res.get("related", [])]
+        for r in (res.get("exact") or []) + (res.get("all") or []) + (res.get("similar") or []):
+            blob = r["link"] + r.get("thumb", "")
+            if any(h in blob for h in XHOSTS) and r["link"] not in seen:
+                seen.add(r["link"])
+                sw = sotwe_of(r["link"])
+                exact.append({**r, "source": "X" + (" · Sotwe: " + sw.rsplit("/", 1)[-1] if sw else ""), "sotwe": sw})
+    similar = []
+    if related:
+        pics = await asyncio.to_thread(ddgs_images, f"site:x.com {related[0]}", 20)
+        similar = [{"title": p["title"], "link": p["link"], "thumb": p["thumb"] or p["image"], "source": "X via " + p.get("engine", "search"), "sotwe": sotwe_of(p["link"])}
+                   for p in pics if any(h in p["link"] + p["image"] for h in XHOSTS)]
+    return {"exact": exact, "similar": similar[:20], "note": "" if exact else "This image wasn't found on X by the engines"}
+
+
 ENGINES = {"google": google, "yandex": yandex, "bing": bing, "tineye": tineye, "sauce": saucenao,
-           "iqdb": iqdb, "ascii2d": ascii2d, "trace": tracemoe, "copyseeker": copyseeker, "baidu": baidu, "reddit": reddit_engine, "yandexru": yandex_ru}
-NAMES = {"reddit": "Reddit", "yandexru": "Yandex RU", "google": "Google Lens", "yandex": "Yandex", "bing": "Bing", "tineye": "TinEye", "sauce": "SauceNAO",
+           "iqdb": iqdb, "ascii2d": ascii2d, "trace": tracemoe, "copyseeker": copyseeker, "baidu": baidu, "reddit": reddit_engine, "yandexru": yandex_ru, "x": x_engine}
+NAMES = {"x": "X / Sotwe", "reddit": "Reddit", "yandexru": "Yandex RU", "google": "Google Lens", "yandex": "Yandex", "bing": "Bing", "tineye": "TinEye", "sauce": "SauceNAO",
          "iqdb": "IQDB", "ascii2d": "ascii2d", "trace": "trace.moe", "copyseeker": "Copyseeker", "baidu": "Baidu"}
 
 
@@ -664,7 +697,41 @@ def public_host(url: str) -> bool:
         return False
 
 
-async def fetch_site(http, name, url):
+NEXT_WORDS = re.compile(r"^\s*(next|next page|more|load more|older|›|»|>|→|volgende|weiter|suivant|siguiente)\s*$", re.I)
+
+
+def next_page(text, base):
+    try:
+        doc = lxml_html.fromstring(text)
+    except Exception:
+        return ""
+    for a_el in doc.iter("a"):
+        href = a_el.get("href") or ""
+        if not href or href.startswith("#") or href.startswith("javascript"):
+            continue
+        rel = (a_el.get("rel") or "").lower(); cls = (a_el.get("class") or "").lower(); lab = (a_el.get("aria-label") or "").lower()
+        if "next" in rel or "next" in cls.split() or "pagination-next" in cls or "next" in lab or NEXT_WORDS.match(a_el.text_content() or ""):
+            return urljoin(base, href)
+    return ""
+
+
+async def fetch_site(http, name, url, pages=3):
+    """Read the site's results page, and follow its 'next page' link up to `pages` pages."""
+    first = await fetch_one_page(http, name, url)
+    results, nxt, seen_pages = first["results"], first.get("next", ""), {url}
+    while nxt and len(seen_pages) < pages and nxt not in seen_pages and len(results) < 90:
+        seen_pages.add(nxt)
+        more = await fetch_one_page(http, name, nxt)
+        known = {r["thumb"] for r in results}
+        results += [r for r in more["results"] if r["thumb"] not in known]
+        nxt = more.get("next", "")
+    first["results"], first["pages"] = results[:90], len(seen_pages)
+    if results:
+        first["error"] = ""
+    return first
+
+
+async def fetch_one_page(http, name, url):
     if not public_host(url):
         return {"name": name, "error": "Address not allowed", "results": []}
     try:
@@ -676,7 +743,9 @@ async def fetch_site(http, name, url):
         text = r.text[:3_000_000]
     except Exception as e:
         return {"name": name, "error": type(e).__name__, "results": []}
-    return parse_results(name, text, str(r.url))
+    res = parse_results(name, text, str(r.url))
+    res["next"] = next_page(text, str(r.url))
+    return res
 
 
 def parse_results(name, text, base):
@@ -703,7 +772,7 @@ def parse_results(name, text, base):
         seen.add(thumb)
         title = (img.get("alt") or img.get("title") or (a_el.text_content().strip() if a_el is not None else ""))[:140]
         out.append({"title": title, "thumb": https(thumb) or thumb, "link": link, "source": name})
-        if len(out) >= 30:
+        if len(out) >= 40:
             break
     return {"name": name, "results": out, "error": "" if out else "No images found (the site may load results with JavaScript)"}
 
@@ -901,7 +970,8 @@ async def thumb(u: str, req: Request):
         return Response(status_code=400)
     try:
         host = urlparse(u).hostname or ""
-        hdr = {**UA, "Referer": "https://image.baidu.com/"} if ("baidu" in host or "bdimg" in host or "bdstatic" in host) else UA
+        hdr = ({**UA, "Referer": "https://image.baidu.com/"} if ("baidu" in host or "bdimg" in host or "bdstatic" in host)
+               else {**UA, "Referer": "https://www.reddit.com/"} if ("redd.it" in host or "reddit" in host) else UA)
         async with httpx.AsyncClient(timeout=10) as http:
             r = await http.get(u, headers=hdr, follow_redirects=True)
             if r.status_code != 200 and u.startswith("https://"):   # some hosts only answer on http
