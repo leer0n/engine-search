@@ -1192,12 +1192,19 @@ async def theme(req: Request):
         for _, res in found:
             for r in (res.get("similar") or []) + (res.get("exact") or []):
                 pool.append({"title": r["title"], "image": "", "thumb": r["thumb"], "link": r["link"], "source": r["source"], "query": ""})
+    # how many different engines (and searches) found each picture: found more often = more likely right
+    found_by, found_q = defaultdict(set), defaultdict(set)
+    for r in pool:
+        k = r.get("image") or r.get("link")
+        if k:
+            found_by[k].add(r.get("engine") or "Search")
+            found_q[k].add(r.get("query") or "")
     seen, score = {}, {}
     for rank, r in enumerate(pool):
         k = r["image"] or r["link"]
         if not k or not (r["thumb"] or r["image"]):
             continue
-        score[k] = score.get(k, 0) + 1 + 1 / (rank + 1) - (0.3 if r.get("engine") == "Bing" else 0)
+        score[k] = score.get(k, 0) + 1 + 1 / (rank + 1) - (0.3 if r.get("engine") == "Bing" else 0) + (0.5 * (len(found_by[k]) - 1) if adv.get("best") and k not in seen else 0)
         seen.setdefault(k, r)
     best = sorted(seen, key=lambda k: -score[k])[:(150 if adv.get("more") else 80)]
     ordered = [seen[k] for k in best]
@@ -1206,7 +1213,9 @@ async def theme(req: Request):
         keep = {r["image"] or r["link"] for r in judged}
         ordered = judged + [r for r in ordered if (r["image"] or r["link"]) not in keep]
     return {"judged": bool(judged), "description": str(plan.get("description", "") or ("Look-alike images (AI was busy: " + note + ")" if note else ""))[:300],
-            "queries": queries, "results": ordered, "advanced": adv.get("on", False)}
+            "queries": queries, "results": ordered, "advanced": adv.get("on", False),
+            "best": [{**seen[k], "engines": sorted(found_by[k]), "times": len(found_q[k])} for k in best
+                     if len(found_by[k]) >= 2 or len(found_q[k]) >= 3][:40] if adv.get("best") else []}
 
 
 X_DOMAINS = ("x.com", "twitter.com", "twimg.com", "sotwe.com", "xcancel.com", "nitter")
