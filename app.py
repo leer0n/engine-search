@@ -525,6 +525,21 @@ X_SYSTEM = """You help find posts on X (Twitter). From the image and/or text, pu
 Never identify private people from their face. Reply ONLY JSON: {"handles":["@..."],"quotes":["exact short phrases from the image"],"queries":["3-6 search queries for X posts"]}"""
 
 
+DIAG = {}   # last error per search type, shown at /diag
+
+
+def serp_sync(params):
+    if not SERP_KEY:
+        return {}
+    try:
+        r = httpx.get("https://serpapi.com/search.json", params={**params, "api_key": SERP_KEY}, timeout=25)
+        d = r.json()
+        return {} if d.get("error") else d
+    except Exception as e:
+        DIAG["serpapi"] = str(e)[:150]
+        return {}
+
+
 def ddgs_images(q, n=30):
     out = []
     for backend in ("bing", "duckduckgo"):
@@ -533,17 +548,42 @@ def ddgs_images(q, n=30):
                 out.append({"title": str(r.get("title", ""))[:160], "image": https(r.get("image")), "thumb": https(r.get("thumbnail")),
                             "link": https(r.get("url")), "source": str(r.get("source", ""))[:60], "query": q,
                             "engine": "Bing" if backend == "bing" else "DuckDuckGo"})
-        except Exception:
+        except Exception as e:
+            DIAG["images_" + backend] = (type(e).__name__ + ": " + str(e))[:150]
             continue
+    if not out:   # free search blocked: use Google Images through SerpApi (1 search)
+        d = serp_sync({"engine": "google_images", "q": q, "safe": "off"})
+        for r in (d.get("images_results") or [])[:n]:
+            out.append({"title": str(r.get("title", ""))[:160], "image": https(r.get("original")), "thumb": https(r.get("thumbnail")),
+                        "link": https(r.get("link")), "source": str(r.get("source", ""))[:60], "query": q, "engine": "Google"})
     return out
 
 
 def ddgs_text(q, n=10):
+    out = []
     try:
-        return [{"title": str(r.get("title", ""))[:160], "link": https(r.get("href")), "text": str(r.get("body", ""))[:240]}
-                for r in DDGS(timeout=8).text(q, safesearch="off", max_results=n)]
-    except Exception:
-        return []
+        out = [{"title": str(r.get("title", ""))[:160], "link": https(r.get("href")), "text": str(r.get("body", ""))[:240]}
+               for r in DDGS(timeout=8).text(q, safesearch="off", max_results=n)]
+    except Exception as e:
+        DIAG["text"] = (type(e).__name__ + ": " + str(e))[:150]
+    if not out:   # free search blocked: use Google through SerpApi (1 search)
+        d = serp_sync({"engine": "google", "q": q, "safe": "off", "num": n})
+        out = [{"title": str(r.get("title", ""))[:160], "link": https(r.get("link")), "text": str(r.get("snippet", ""))[:240]}
+               for r in (d.get("organic_results") or [])[:n]]
+    return out
+
+
+@app.get("/diag")
+async def diag():
+    """Open this address in a browser to see whether the free searches work from the server."""
+    def test():
+        try:
+            return len(DDGS(timeout=8).text("cats", max_results=5)), len(DDGS(timeout=8).images("cats", max_results=5, backend="bing"))
+        except Exception as e:
+            DIAG["diag"] = (type(e).__name__ + ": " + str(e))[:150]
+            return -1, -1
+    t, i = await asyncio.to_thread(test)
+    return {"free_text_results": t, "free_image_results": i, "last_errors": DIAG, "serpapi_key_set": bool(SERP_KEY), "gemini_key_set": bool(GEMINI_KEY)}
 
 
 @app.post("/theme")
