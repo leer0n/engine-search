@@ -210,13 +210,46 @@ async def reddit_engine(c, img, opts):
                 seen.add(r["link"]); exact.append({**r, "source": "Reddit"})
     similar = []
     if related:
-        pics = await asyncio.to_thread(ddgs_images, f"site:reddit.com {related[0]}", 20)
-        similar = [{"title": p["title"], "link": p["link"], "thumb": p["thumb"] or p["image"], "source": "Reddit via " + p.get("engine", "search")}
-                   for p in pics if "redd" in p["link"] + p["image"]]
+        media, _ = await asyncio.to_thread(reddit_media, related[0], 40)
+        if media:
+            similar = [{"title": m["title"], "link": m["link"], "thumb": m["thumb"], "source": m["sub"] + (" · video" if m["video"] else "")} for m in media]
+        else:
+            pics = await asyncio.to_thread(ddgs_images, f"site:reddit.com {related[0]}", 20)
+            similar = [{"title": p["title"], "link": p["link"], "thumb": p["thumb"] or p["image"], "source": "Reddit via " + p.get("engine", "search")}
+                       for p in pics if "redd" in p["link"] + p["image"]]
     if all(isinstance(r, Exception) for r in found):
         raise found[0]
     return {"exact": exact, "similar": similar[:20],
             "note": "No Reddit posts with this image were found" if not exact else ""}
+
+
+def xcancel_search(q, n=20):
+    """X posts from xcancel's own search page. If xcancel asks for a browser check, we skip it (no bypassing)."""
+    try:
+        r = httpx.get("https://xcancel.com/search", params={"f": "tweets", "q": q}, headers=UA, timeout=12, follow_redirects=True)
+        if r.status_code != 200 or "timeline-item" not in r.text:
+            DIAG["xcancel"] = f"status {r.status_code}, no timeline (may require a browser check)"
+            return [], []
+        doc = lxml_html.fromstring(r.text)
+    except Exception as e:
+        DIAG["xcancel"] = (type(e).__name__ + ": " + str(e))[:150]
+        return [], []
+    posts, pics = [], []
+    for item in doc.find_class("timeline-item")[:n]:
+        a_el = next(iter(item.find_class("tweet-link")), None)
+        path = a_el.get("href", "") if a_el is not None else ""
+        link = "https://x.com" + path.split("#")[0] if path.startswith("/") else ""
+        user = path.split("/")[1] if path.count("/") >= 2 else ""
+        body = " ".join(c.text_content().strip() for c in item.find_class("tweet-content"))[:240]
+        if not link:
+            continue
+        posts.append({"title": ("@" + user + ": " if user else "") + body[:120], "link": link, "text": body, "sotwe": sotwe_of(link)})
+        for img in item.iter("img"):
+            src = img.get("src") or ""
+            if "/pic/" in src:
+                pics.append({"title": body[:120], "link": link, "thumb": "https://xcancel.com" + src if src.startswith("/") else src,
+                             "image": "", "source": "X @" + user, "sotwe": sotwe_of(link)})
+    return posts, pics
 
 
 XHOSTS = ("x.com", "twitter.com", "twimg.com", "sotwe.com", "xcancel.com", "nitter")
@@ -245,6 +278,9 @@ async def x_engine(c, img, opts):
                 exact.append({**r, "source": "X" + (" · Sotwe: " + sw.rsplit("/", 1)[-1] if sw else ""), "sotwe": sw})
     similar = []
     if related:
+        _, xp = await asyncio.to_thread(xcancel_search, related[0], 20)
+        similar = [{**p, "source": p["source"] + " (xcancel)"} for p in xp]
+    if related and not similar:
         pics = await asyncio.to_thread(ddgs_images, f"site:x.com {related[0]}", 20)
         similar = [{"title": p["title"], "link": p["link"], "thumb": p["thumb"] or p["image"], "source": "X via " + p.get("engine", "search"), "sotwe": sotwe_of(p["link"])}
                    for p in pics if any(h in p["link"] + p["image"] for h in XHOSTS)]
@@ -640,7 +676,11 @@ async def diag():
             DIAG["diag"] = (type(e).__name__ + ": " + str(e))[:150]
             return -1, -1
     t, i = await asyncio.to_thread(test)
-    return {"free_text_results": t, "free_image_results": i, "openrouter_key_set": bool(OPENROUTER_KEY),
+    v = await asyncio.to_thread(lambda: (len(ddgs_videos_raw("cats", 5)), len(youtube_direct("cats", 5)), len(bing_videos("cats", 5)), len(dailymotion_videos("cats", 5))))
+    rm = await asyncio.to_thread(lambda: len(reddit_media("cats", 10)[0]))
+    xc = await asyncio.to_thread(lambda: len(xcancel_search("cats", 5)[0]))
+    return {"videos_duckduckgo": v[0], "videos_youtube_direct": v[1], "videos_bing": v[2], "videos_dailymotion": v[3], "reddit_api_media": rm, "reddit_api_set": bool(REDDIT_ID and REDDIT_SECRET),
+            "xcancel_posts": xc, "free_text_results": t, "free_image_results": i, "openrouter_key_set": bool(OPENROUTER_KEY),
             "groq_key_set": bool(GROQ_KEY), "firecrawl_key_set": bool(FIRECRAWL_KEY), "last_errors": DIAG, "serpapi_key_set": bool(SERP_KEY), "gemini_key_set": bool(GEMINI_KEY)}
 
 
@@ -737,7 +777,8 @@ async def x_search(req: Request):
     handles = list(dict.fromkeys(h if h.startswith("@") else "@" + h for h in handles if h.strip("@")))
     quotes = ['"' + str(t)[:80] + '"' for t in (plan.get("quotes") or [])][:2]
     searchq = (queries + quotes + handles)[:5]
-    text_jobs = [asyncio.to_thread(ddgs_text, f"site:x.com {x}", 8) for x in searchq[:4]]
+    text_jobs = [asyncio.to_thread(xcancel_search, x, 20) for x in searchq[:2]]
+    text_jobs += [asyncio.to_thread(ddgs_text, f"site:x.com {x}", 8) for x in searchq[:4]]
     text_jobs += [asyncio.to_thread(ddgs_text, f"site:sotwe.com {x}", 8) for x in searchq[:2]]
     text_jobs += [asyncio.to_thread(ddgs_images, f"site:x.com {searchq[0]}", 15)] if searchq else []
     done, pending = await asyncio.wait([asyncio.ensure_future(j) for j in text_jobs] + img_jobs, timeout=30)
@@ -748,6 +789,13 @@ async def x_search(req: Request):
         try:
             res = t.result()
         except Exception:
+            continue
+        if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], list):   # xcancel (posts, pictures)
+            for r in res[0]:
+                if r["link"] not in seen:
+                    seen.add(r["link"]); posts.append(r)
+            for r in res[1]:
+                pics.append(r)
             continue
         if isinstance(res, tuple):   # image engine result
             for r in (res[1].get("exact") or []) + (res[1].get("similar") or []):
@@ -966,7 +1014,10 @@ async def my_sites(req: Request):
         if ref_img and parse_image(ref_img)[0] is not None:
             _, r = await run("x" if kind == "x" else "reddit", parse_image(ref_img)[0], {})
             res += [{**x, "source": name} for x in (r.get("exact") or []) + (r.get("similar") or [])]
-        if want_q:
+        if want_q and kind == "reddit":
+            media, _ = await asyncio.to_thread(reddit_media, want_q, 50)
+            res += [{"title": m["title"], "thumb": m["thumb"], "link": m["link"], "source": name + " · " + m["sub"]} for m in media]
+        if want_q and not (kind == "reddit" and res):
             pics = await asyncio.to_thread(ddgs_images, f"site:{site} {want_q}", 30)
             res += [{"title": p["title"], "thumb": p["thumb"] or p["image"], "link": p["link"], "source": name + " via " + p.get("engine", "search"),
                      "sotwe": sotwe_of(p["link"]) if kind == "x" else ""} for p in pics if any(h in p["link"] + p["image"] for h in hosts)]
@@ -1068,9 +1119,91 @@ def youtube_fallback(q, n=12):
     return out[:n]
 
 
+def youtube_direct(q, n=12):
+    """Read YouTube's own search results page (video ids and titles are in the page itself)."""
+    try:
+        r = httpx.get("https://www.youtube.com/results", params={"search_query": q, "hl": "en"},
+                      headers={**UA, "Accept-Language": "en-US,en;q=0.9"}, timeout=12, follow_redirects=True)
+        out, seen = [], set()
+        for m in re.finditer(r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})".{0,1500}?"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"', r.text):
+            vid, title = m.group(1), m.group(2)
+            if vid in seen:
+                continue
+            seen.add(vid)
+            chunk = r.text[m.start():m.start() + 4000]
+            dur = re.search(r'"lengthText":\{.{0,400}?"simpleText":"([0-9:]+)"', chunk)
+            ch = re.search(r'"ownerText":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"', chunk)
+            pub = re.search(r'"publishedTimeText":\{"simpleText":"([^"]+)"', chunk)
+            out.append({"title": json.loads('"' + title + '"')[:160], "link": "https://www.youtube.com/watch?v=" + vid,
+                        "thumb": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg", "duration": dur.group(1) if dur else "",
+                        "publisher": json.loads('"' + ch.group(1) + '"')[:60] if ch else "YouTube", "published": pub.group(1) if pub else "", "query": q})
+            if len(out) >= n:
+                break
+        if not out:
+            DIAG["youtube"] = f"no videos parsed (status {r.status_code})"
+        return out
+    except Exception as e:
+        DIAG["youtube"] = (type(e).__name__ + ": " + str(e))[:150]
+        return []
+
+
+def bing_videos(q, n=12):
+    """Bing's own video search: covers many sites (YouTube, Vimeo, Dailymotion, TikTok, news and more)."""
+    try:
+        r = httpx.get("https://www.bing.com/videos/search", params={"q": q, "adlt": "off"}, headers=UA, timeout=12, follow_redirects=True)
+        out = []
+        for m in re.finditer(r'vrhm="([^"]+)"', r.text):
+            try:
+                d = json.loads(m.group(1).replace("&quot;", '"').replace("&amp;", "&"))
+            except Exception:
+                continue
+            link = https(d.get("murl") or d.get("pgurl"))
+            if not link:
+                continue
+            thumb = "https://tse1.mm.bing.net/th?id=" + d["thid"] if d.get("thid") else ""
+            host = urlparse(link).hostname or ""
+            out.append({"title": str(d.get("vt", ""))[:160], "link": link, "thumb": thumb, "duration": str(d.get("du", ""))[:12],
+                        "publisher": host.replace("www.", ""), "published": "", "query": q, "from": "Bing Video"})
+            if len(out) >= n:
+                break
+        if not out:
+            DIAG["bing_videos"] = f"no videos parsed (status {r.status_code})"
+        return out
+    except Exception as e:
+        DIAG["bing_videos"] = (type(e).__name__ + ": " + str(e))[:150]
+        return []
+
+
+def dailymotion_videos(q, n=8):
+    """Dailymotion's official public API (no key needed)."""
+    try:
+        r = httpx.get("https://api.dailymotion.com/videos", params={"search": q, "limit": n, "fields": "title,url,thumbnail_360_url,duration,owner.screenname,created_time"}, timeout=12)
+        out = []
+        for v in r.json().get("list", []):
+            s = int(v.get("duration") or 0)
+            out.append({"title": str(v.get("title", ""))[:160], "link": https(v.get("url")), "thumb": https(v.get("thumbnail_360_url")),
+                        "duration": f"{s // 60}:{s % 60:02d}" if s else "", "publisher": "Dailymotion · " + str(v.get("owner.screenname", ""))[:40],
+                        "published": time.strftime("%Y-%m-%d", time.gmtime(v["created_time"])) if v.get("created_time") else "", "query": q, "from": "Dailymotion"})
+        return [o for o in out if o["link"]]
+    except Exception as e:
+        DIAG["dailymotion"] = (type(e).__name__ + ": " + str(e))[:150]
+        return []
+
+
 def ddgs_videos(q, n=12):
-    vids = ddgs_videos_raw(q, n)
-    return vids or youtube_fallback(q, n)
+    """Videos from several places at once, mixed so no single site dominates."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(4) as ex:
+        jobs = [ex.submit(f, q, n) for f in (ddgs_videos_raw, bing_videos, youtube_direct, dailymotion_videos)]
+        lists = [j.result() for j in jobs]
+    lists[0] = [{**v, "from": v.get("from", "DuckDuckGo")} for v in lists[0]]
+    lists[2] = [{**v, "from": "YouTube"} for v in lists[2]]
+    out, seen = [], set()
+    for i in range(n):
+        for L in lists:
+            if i < len(L) and L[i]["link"] not in seen:
+                seen.add(L[i]["link"]); out.append(L[i])
+    return out or youtube_fallback(q, n)
 
 
 def ddgs_videos_raw(q, n=12):
@@ -1083,11 +1216,12 @@ def ddgs_videos_raw(q, n=12):
                         "duration": str(r.get("duration", ""))[:12], "publisher": str(r.get("publisher") or r.get("uploader") or "")[:60],
                         "published": str(r.get("published", ""))[:10], "query": q})
         return [o for o in out if o["link"]]
-    except Exception:
+    except Exception as e:
+        DIAG["videos_ddg"] = (type(e).__name__ + ": " + str(e))[:150]
         return []
 
 
-async def videos_for(queries, per=10, total=24):
+async def videos_for(queries, per=12, total=30):
     got = await asyncio.gather(*(asyncio.to_thread(ddgs_videos, q, per) for q in [q for q in queries if q][:3]))
     seen, out = set(), []
     for i in range(per):                       # take turns between queries
@@ -1137,6 +1271,54 @@ async def thumb(u: str, req: Request):
 
 
 # ---------- Reddit: posts and pictures from Reddit for any search ----------
+REDDIT_ID = os.environ.get("REDDIT_CLIENT_ID", "")
+REDDIT_SECRET = os.environ.get("REDDIT_CLIENT_SECRET", "")
+_reddit_token = {"v": "", "exp": 0}
+
+
+def reddit_token():
+    if not (REDDIT_ID and REDDIT_SECRET):
+        return ""
+    if _reddit_token["v"] and _reddit_token["exp"] > time.time() + 60:
+        return _reddit_token["v"]
+    try:
+        r = httpx.post("https://www.reddit.com/api/v1/access_token", auth=(REDDIT_ID, REDDIT_SECRET),
+                       data={"grant_type": "client_credentials"}, headers={"User-Agent": "ReverseSearchHub/1.0"}, timeout=15)
+        d = r.json()
+        _reddit_token.update(v=d.get("access_token", ""), exp=time.time() + int(d.get("expires_in", 3600)))
+        return _reddit_token["v"]
+    except Exception as e:
+        DIAG["reddit_api"] = str(e)[:150]
+        return ""
+
+
+def reddit_media(q, n=50):
+    """Reddit's own search through its official API: returns picture, gallery and video posts (like Reddit's Media tab)."""
+    tok = reddit_token()
+    if not tok:
+        return [], []
+    try:
+        r = httpx.get("https://oauth.reddit.com/search", params={"q": q, "limit": n, "raw_json": 1, "include_over_18": "on", "sort": "relevance", "type": "link"},
+                      headers={"Authorization": "Bearer " + tok, "User-Agent": "ReverseSearchHub/1.0"}, timeout=15)
+        posts = [c.get("data", {}) for c in (r.json().get("data", {}).get("children") or [])]
+    except Exception as e:
+        DIAG["reddit_api"] = str(e)[:150]
+        return [], []
+    media, text = [], []
+    for p in posts:
+        link = "https://www.reddit.com" + str(p.get("permalink", ""))
+        prev = ((p.get("preview") or {}).get("images") or [{}])[0]
+        res = prev.get("resolutions") or []
+        thumb = (res[min(2, len(res) - 1)]["url"] if res else (prev.get("source") or {}).get("url", "")) or ""
+        if not thumb and p.get("is_gallery"):
+            meta = list((p.get("media_metadata") or {}).values())
+            thumb = ((meta[0].get("p") or [{}])[-1].get("u", "")) if meta else ""
+        item = {"title": str(p.get("title", ""))[:160], "link": link, "sub": "r/" + str(p.get("subreddit", "")),
+                "text": str(p.get("selftext", ""))[:200], "image": https(thumb), "thumb": https(thumb),
+                "video": bool(p.get("is_video")), "source": "r/" + str(p.get("subreddit", ""))}
+        (media if item["thumb"] else text).append(item)
+    return media, text
+
 def reddit_posts(q, n=8):
     out = []
     for r in ddgs_text(f"site:reddit.com {q}", n):
@@ -1159,6 +1341,9 @@ async def reddit(req: Request):
     qs = [str(x).strip()[:120] for x in ([body.get("q")] + list(body.get("queries") or [])) if x and str(x).strip()][:3]
     if not qs:
         return JSONResponse({"error": "Nothing to search"}, 400)
+    media, rtext = await asyncio.to_thread(reddit_media, qs[0], 50)
+    if media or rtext:   # Reddit's own search worked
+        return {"posts": rtext[:20], "images": media[:40], "source": "Reddit search"}
     texts = await asyncio.gather(*(asyncio.to_thread(reddit_posts, q, 8) for q in qs))
     pics = await asyncio.to_thread(ddgs_images, f"site:reddit.com {qs[0]}", 20)
     seen, posts = set(), []
@@ -1167,7 +1352,7 @@ async def reddit(req: Request):
             if i < len(t) and t[i]["link"] not in seen:
                 seen.add(t[i]["link"]); posts.append(t[i])
     pics = [p for p in pics if "redd" in (p["link"] + p["image"])][:20]
-    return {"posts": posts[:20], "images": pics}
+    return {"posts": posts[:20], "images": pics, "source": "search engines"}
 
 
 # ---------- AI image reader: Gemini describes the image and reads its text ----------
