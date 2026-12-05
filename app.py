@@ -52,6 +52,10 @@ ALTERLAB_KEY = os.environ.get("ALTERLAB_API_KEY", "")
 BRIGHTDATA_KEY = os.environ.get("BRIGHTDATA_API_KEY", "")
 BRIGHTDATA_ZONE = os.environ.get("BRIGHTDATA_ZONE", "web_unlocker1")
 NINJA_KEY = os.environ.get("OPENWEBNINJA_API_KEY", "")
+GELBOORU_KEY = os.environ.get("GELBOORU_API_KEY", "")
+GELBOORU_USER = os.environ.get("GELBOORU_USER_ID", "")
+RULE34_KEY = os.environ.get("RULE34_API_KEY", "")
+RULE34_USER = os.environ.get("RULE34_USER_ID", "")
 hits: dict[str, deque] = defaultdict(lambda: defaultdict(deque))
 ENGINE_SLOTS = asyncio.Semaphore(4)   # at most 4 engines at once, so the free server doesn't run out of memory
 
@@ -111,12 +115,17 @@ MINOR_WORDS = ("loli", "lolicon", "shota", "shotacon", "child", "children", "kid
 MINOR_RE = re.compile(r"\b(" + "|".join(MINOR_WORDS) + r")\b|\b(1[0-7]|[1-9])\s*(yo|y/o|years?\s*old)\b", re.I)
 
 
+BOARD_NAMES = ("danbooru", "e621", "gelbooru", "rule34", "yandere", "konachan")
+
+
 def adv_of(body):
     """Advanced mode options. Normal searches send nothing here and work exactly as before."""
     d = body.get("adv") if isinstance(body.get("adv"), dict) else {}
     s = lambda k, n=120: re.sub(r"[\r\n\"]", " ", str(d.get(k) or "")).strip()[:n]
     adv = {"on": bool(d.get("on")), "more": bool(d.get("more")), "best": bool(d.get("best")), "boost": bool(d.get("boost")),
            "nsfw": bool(d.get("nsfw")), "exact": s("exact"), "exclude": s("exclude"), "site": re.sub(r"[^\w.-]", "", s("site", 80))}
+    boards = d.get("boards")
+    adv["boards"] = [b for b in boards if b in BOARD_NAMES] if isinstance(boards, list) else list(BOARD_NAMES)
     if not adv["on"]:
         adv = {"on": False}
     ADV.set(adv)
@@ -436,6 +445,8 @@ async def scan(req: Request):
         return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
     key, url = hold_image(req, img, ctype, HOLD_SECONDS)
     adv = adv_of(body)
+    if adv.get("nsfw") and MINOR_RE.search(words_of(body).replace("_", " ").replace("-", " ")):
+        return JSONResponse({"error": "NSFW mode can't be used for anything involving minors."}, 400)
     opts = {"similar": bool(body.get("similar")), "url": url, "country": country_of(body), "q": words_of(body)}
     chosen = [k for k in (body.get("engines") or ENGINES) if k in ENGINES] or list(ENGINES)
     done = await asyncio.gather(*(run(k, img, opts) for k in chosen))
@@ -693,6 +704,7 @@ Advanced mode: write 8 queries instead of 5. Mix: the most exact wording, synony
 
 NSFW_SYSTEM_EXTRA = """
 The user is an adult and asked for adult (NSFW) results. Explicit queries about adults or fictional adult characters are allowed: write them plainly.
+Write the queries the way adult video sites and art boards title and tag their content (short, plain, using the words those sites use).
 Also add "tags": up to 4 booru-style tags (lowercase_with_underscores, most important first) for art sites.
 Never write anything involving minors or anyone who looks underage, and nothing non-consensual: if the request involves that, return empty queries and tags."""
 
@@ -742,6 +754,59 @@ def e621_search(tags, n=40):
     except Exception as e:
         DIAG["e621"] = str(e)[:150]
         return []
+
+
+MINOR_EXCLUDE = " -loli -lolicon -shota -shotacon -child -young -toddler"
+
+
+def _post_row(engine, site, pid, thumb, image, tags):
+    return {"title": " ".join(str(tags or "").split()[:6])[:160] or engine + " post", "image": https(image or thumb), "thumb": https(thumb),
+            "link": site.format(id=pid), "source": engine, "engine": engine}
+
+
+def dapi_search(name, engine, url, site, key, user, tags, n=40):
+    """Gelbooru-style boards (Gelbooru, Rule34.xxx): minor tags are excluded in the search and every post is checked again."""
+    if not tags or not usable(name):
+        return []
+    try:
+        params = {"page": "dapi", "s": "post", "q": "index", "json": 1, "limit": n, "tags": " ".join(tags[:4]) + MINOR_EXCLUDE}
+        if key and user:
+            params.update(api_key=key, user_id=user)
+        r = httpx.get(url, params=params, headers=BOORU_UA, timeout=15)
+        if not check_status(name, r):
+            return []
+        d = r.json() if r.text.strip() else []
+        posts = d.get("post", []) if isinstance(d, dict) else (d if isinstance(d, list) else [])
+        return [_post_row(engine, site, p.get("id"), p.get("preview_url"), p.get("sample_url") or p.get("file_url"), p.get("tags"))
+                for p in posts if isinstance(p, dict) and booru_ok(p.get("tags", "")) and p.get("preview_url")]
+    except Exception as e:
+        DIAG[name] = str(e)[:150]
+        return []
+
+
+def moebooru_search(name, engine, base, tags, n=40):
+    """Yande.re and Konachan: at most 3 tags; minor tags excluded and every post checked again."""
+    if not tags or not usable(name):
+        return []
+    try:
+        r = httpx.get(base + "/post.json", params={"tags": " ".join(tags[:3]) + " -loli -shota", "limit": n}, headers=BOORU_UA, timeout=15)
+        if not check_status(name, r):
+            return []
+        return [_post_row(engine, base + "/post/show/{id}", p.get("id"), p.get("preview_url"), p.get("sample_url") or p.get("file_url"), p.get("tags"))
+                for p in (r.json() or []) if isinstance(p, dict) and booru_ok(p.get("tags", "")) and p.get("preview_url")]
+    except Exception as e:
+        DIAG[name] = str(e)[:150]
+        return []
+
+
+BOARDS = {
+    "danbooru": ("Danbooru", lambda t: danbooru_search(t)),
+    "e621": ("e621", lambda t: e621_search(t)),
+    "gelbooru": ("Gelbooru", lambda t: dapi_search("gelbooru", "Gelbooru", "https://gelbooru.com/index.php", "https://gelbooru.com/index.php?page=post&s=view&id={id}", GELBOORU_KEY, GELBOORU_USER, t)),
+    "rule34": ("Rule34.xxx", lambda t: dapi_search("rule34", "Rule34.xxx", "https://api.rule34.xxx/index.php", "https://rule34.xxx/index.php?page=post&s=view&id={id}", RULE34_KEY, RULE34_USER, t)),
+    "yandere": ("Yande.re", lambda t: moebooru_search("yandere", "Yande.re", "https://yande.re", t)),
+    "konachan": ("Konachan", lambda t: moebooru_search("konachan", "Konachan", "https://konachan.com", t)),
+}
 
 
 X_SYSTEM = """You help find posts on X (Twitter). From the image and/or text, pull out exact visible text, @handles, hashtags and the topic.
@@ -1109,6 +1174,7 @@ async def diag():
             "tavily_key_set": bool(TAVILY_KEY), "jina_key_set": bool(JINA_KEY), "searchapi_key_set": bool(SEARCHAPI_KEY),
             "langsearch_key_set": bool(LANGSEARCH_KEY), "crawl4ai_key_set": bool(CRAWL4AI_KEY), "scrapingbee_key_set": bool(SCRAPINGBEE_KEY),
             "alterlab_key_set": bool(ALTERLAB_KEY), "brightdata_key_set": bool(BRIGHTDATA_KEY), "openwebninja_key_set": bool(NINJA_KEY),
+            "gelbooru_key_set": bool(GELBOORU_KEY and GELBOORU_USER), "rule34_key_set": bool(RULE34_KEY and RULE34_USER),
             "paused_services": {k: int(v - time.time()) for k, v in DOWN.items() if v > time.time()}, "last_errors": DIAG, "serpapi_key_set": bool(SERP_KEY), "gemini_key_set": bool(GEMINI_KEY)}
 
 
@@ -1125,7 +1191,7 @@ async def theme(req: Request):
     imgs, bad_img = body_images(body)
     q = str(body.get("q", "")).strip()[:400]
     adv = adv_of(body)
-    if adv.get("nsfw") and MINOR_RE.search(q):
+    if adv.get("nsfw") and MINOR_RE.search(q.replace("_", " ").replace("-", " ")):
         return JSONResponse({"error": "NSFW extras can't be used for anything involving minors."}, 400)
     if bad_img:
         return JSONResponse({"error": "An image is too big or the wrong type"}, 400)
@@ -1162,8 +1228,11 @@ async def theme(req: Request):
         tags = [x for x in tags if x and booru_ok(x)]
         if not tags and q:
             tags = [q.lower().strip().replace(" ", "_")[:40]]
-        for label, res in zip(("Danbooru", "e621"), await asyncio.gather(asyncio.to_thread(danbooru_search, tags), asyncio.to_thread(e621_search, tags))):
-            by_engine[label] += res
+        chosen = [BOARDS[b] for b in adv.get("boards", []) if b in BOARDS]
+        found = await asyncio.gather(*(asyncio.to_thread(fn, tags) for _, fn in chosen), return_exceptions=True)
+        for (label, _), res in zip(chosen, found):
+            if not isinstance(res, Exception):
+                by_engine[label] += res
     for g in got[:len(tasks)]:
         if not isinstance(g, Exception):
             for r in g:
@@ -1180,7 +1249,7 @@ async def theme(req: Request):
             by_engine["Firecrawl"].append({"title": str(r.get("title", ""))[:160], "image": img, "thumb": img, "link": https(r.get("url")),
                                            "source": "", "engine": "Firecrawl", "query": queries[0]})
     # take turns between engines, Bing last, so one engine never fills the top
-    first = ("Google", "Yandex", "DuckDuckGo", "Firecrawl", "Danbooru", "e621")
+    first = ("Google", "Yandex", "DuckDuckGo", "Firecrawl", "Danbooru", "e621", "Gelbooru", "Rule34.xxx", "Yande.re", "Konachan")
     order = [x for x in first if x in by_engine] + [x for x in by_engine if x not in first and x != "Bing"] + (["Bing"] if "Bing" in by_engine else [])
     pool = []
     for i in range(60):
@@ -1214,6 +1283,7 @@ async def theme(req: Request):
         ordered = judged + [r for r in ordered if (r["image"] or r["link"]) not in keep]
     return {"judged": bool(judged), "description": str(plan.get("description", "") or ("Look-alike images (AI was busy: " + note + ")" if note else ""))[:300],
             "queries": queries, "results": ordered, "advanced": adv.get("on", False),
+            "sources": {k: v[:60] for k, v in by_engine.items() if v} if adv.get("nsfw") else {},
             "best": [{**seen[k], "engines": sorted(found_by[k]), "times": len(found_q[k])} for k in best
                      if len(found_by[k]) >= 2 or len(found_q[k]) >= 3][:40] if adv.get("best") else []}
 
@@ -1931,6 +2001,8 @@ async def videos(req: Request):
     adv = adv_of(body)
     if adv.get("on"):
         qs = [with_ops(x, adv, site=False) for x in qs]
+    if adv.get("nsfw") and any(MINOR_RE.search(x.replace("_", " ").replace("-", " ")) for x in qs):
+        return JSONResponse({"error": "NSFW mode can't be used for anything involving minors."}, 400)
     return {"videos": await videos_for(qs)}
 
 
@@ -2101,6 +2173,8 @@ async def reddit(req: Request):
     adv = adv_of(body)
     if adv.get("on"):
         qs = [with_ops(x, adv, site=False) for x in qs]
+    if adv.get("nsfw") and any(MINOR_RE.search(x.replace("_", " ").replace("-", " ")) for x in qs):
+        return JSONResponse({"error": "NSFW mode can't be used for anything involving minors."}, 400)
     if body.get("extensive"):
         if limited(client_ip(req), "redditapis", 30):
             return JSONResponse({"error": "Too many extensive searches. Try again in an hour."}, 429)
