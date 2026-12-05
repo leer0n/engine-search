@@ -176,9 +176,30 @@ async def baidu(c, img, opts):
     r = await BaiDu(client=c).search(file=img)
     return {"exact": rows(getattr(r, "exact_matches", []), "Baidu"), "similar": rows(r.raw, "Baidu"), "page": page_of(r)}
 
+async def reddit_engine(c, img, opts):
+    """Reddit has no image search, so ask Yandex, Bing and Google where this image appears and keep the Reddit hits."""
+    found = await asyncio.gather(yandex(c, img, {}), bing(c, img, {}), google(c, img, opts), return_exceptions=True)
+    exact, seen, related = [], set(), []
+    for res in found:
+        if isinstance(res, Exception):
+            continue
+        related += [r["title"] for r in res.get("related", [])]
+        for r in (res.get("exact") or []) + (res.get("all") or []) + (res.get("similar") or []):
+            if ("reddit.com" in r["link"] or "redd.it" in r["link"] or "redd.it" in r.get("thumb", "")) and r["link"] not in seen:
+                seen.add(r["link"]); exact.append({**r, "source": "Reddit"})
+    similar = []
+    if related:
+        pics = await asyncio.to_thread(ddgs_images, f"site:reddit.com {related[0]}", 20)
+        similar = [{"title": p["title"], "link": p["link"], "thumb": p["thumb"] or p["image"], "source": "Reddit"} for p in pics if "redd" in p["link"] + p["image"]]
+    if all(isinstance(r, Exception) for r in found):
+        raise found[0]
+    return {"exact": exact, "similar": similar[:20],
+            "note": "No Reddit posts with this image were found" if not exact else ""}
+
+
 ENGINES = {"google": google, "yandex": yandex, "bing": bing, "tineye": tineye, "sauce": saucenao,
-           "iqdb": iqdb, "ascii2d": ascii2d, "trace": tracemoe, "copyseeker": copyseeker, "baidu": baidu}
-NAMES = {"google": "Google Lens", "yandex": "Yandex", "bing": "Bing", "tineye": "TinEye", "sauce": "SauceNAO",
+           "iqdb": iqdb, "ascii2d": ascii2d, "trace": tracemoe, "copyseeker": copyseeker, "baidu": baidu, "reddit": reddit_engine}
+NAMES = {"reddit": "Reddit", "google": "Google Lens", "yandex": "Yandex", "bing": "Bing", "tineye": "TinEye", "sauce": "SauceNAO",
          "iqdb": "IQDB", "ascii2d": "ascii2d", "trace": "trace.moe", "copyseeker": "Copyseeker", "baidu": "Baidu"}
 
 
