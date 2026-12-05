@@ -101,8 +101,44 @@ def item(title="", url="", thumb="", source="", similarity=None):
     return out
 
 
-def clean(items, n=24):
-    return [i for i in items if i["link"]][:n]
+import contextvars as _cv
+MAXN = _cv.ContextVar("maxn", default=24)   # results kept per engine section (more in Advanced mode)
+ADV = _cv.ContextVar("adv", default={})
+
+# words that mean minors: NSFW extras are refused for these, and booru posts with these tags are dropped
+MINOR_WORDS = ("loli", "lolicon", "shota", "shotacon", "child", "children", "kid", "kids", "minor", "underage", "preteen", "teen", "teens",
+               "young", "toddler", "baby", "cub", "schoolgirl", "schoolboy", "jailbait", "little_girl", "little_boy", "aged_down", "petite_child")
+MINOR_RE = re.compile(r"\b(" + "|".join(MINOR_WORDS) + r")\b|\b(1[0-7]|[1-9])\s*(yo|y/o|years?\s*old)\b", re.I)
+
+
+def adv_of(body):
+    """Advanced mode options. Normal searches send nothing here and work exactly as before."""
+    d = body.get("adv") if isinstance(body.get("adv"), dict) else {}
+    s = lambda k, n=120: re.sub(r"[\r\n\"]", " ", str(d.get(k) or "")).strip()[:n]
+    adv = {"on": bool(d.get("on")), "more": bool(d.get("more")), "best": bool(d.get("best")), "boost": bool(d.get("boost")),
+           "nsfw": bool(d.get("nsfw")), "exact": s("exact"), "exclude": s("exclude"), "site": re.sub(r"[^\w.-]", "", s("site", 80))}
+    if not adv["on"]:
+        adv = {"on": False}
+    ADV.set(adv)
+    MAXN.set(60 if adv.get("more") else 24)
+    return adv
+
+
+def with_ops(q, adv, site=True):
+    """Adds Advanced search words: exact phrase, words to leave out, one site only."""
+    if not adv.get("on"):
+        return q
+    out = q
+    if adv.get("exact") and adv["exact"].lower() not in q.lower():
+        out += ' "' + adv["exact"] + '"'
+    out += "".join(" -" + w for w in adv.get("exclude", "").replace(",", " ").split() if w)
+    if site and adv.get("site"):
+        out += " site:" + adv["site"]
+    return out.strip()
+
+
+def clean(items, n=None):
+    return [i for i in items if i["link"]][:(n or MAXN.get())]
 
 
 def page_of(r):
@@ -187,7 +223,7 @@ async def tineye(c, img, opts):
     return {"exact": clean([item(i.domain, i.url, i.thumbnail, i.domain) for i in r.raw]), "similar": [], "note": "TinEye only finds copies of the same image", "page": page_of(r)}
 
 async def saucenao(c, img, opts):
-    r = await SauceNAO(client=c, api_key=SAUCENAO_KEY).search(file=img)
+    r = await SauceNAO(client=c, api_key=SAUCENAO_KEY, numres=16 if ADV.get().get("more") else 5).search(file=img)
     return {"exact": rows([i for i in r.raw if i.similarity >= 80]), "similar": rows([i for i in r.raw if 50 <= i.similarity < 80]), "page": page_of(r)}
 
 async def iqdb(c, img, opts):
@@ -360,6 +396,35 @@ async def read_image(req):
     return body, img, ctype
 
 
+def link_key(u):
+    p = urlparse(u or "")
+    host = (p.hostname or "").replace("www.", "").replace("m.", "", 1) if p.hostname else ""
+    keep = p.query if host.endswith(("youtube.com", "pixiv.net")) or "viewtopic" in p.path or "showthread" in p.path else ""
+    return (host + p.path.rstrip("/") + ("?" + keep if keep else "")).lower()
+
+
+def best_across(results):
+    """Pages that several engines found on their own: usually the most reliable matches."""
+    seen = {}
+    for eng, res in results.items():
+        if not isinstance(res, dict):
+            continue
+        for kind in ("exact", "similar", "results"):
+            for r in res.get(kind) or []:
+                k = link_key(r.get("link"))
+                if not k:
+                    continue
+                e = seen.setdefault(k, {**r, "engines": [], "exactly": False})
+                if eng not in e["engines"]:
+                    e["engines"].append(eng)
+                e["exactly"] = e["exactly"] or kind == "exact"
+                if not e.get("thumb") and r.get("thumb"):
+                    e["thumb"] = r["thumb"]
+    multi = [v for v in seen.values() if len(v["engines"]) >= 2]
+    multi.sort(key=lambda v: (-len(v["engines"]), not v["exactly"], -(v.get("similarity") or 0)))
+    return multi[:40]
+
+
 @app.post("/scan")
 async def scan(req: Request):
     if (bad := gate(req)):
@@ -370,10 +435,14 @@ async def scan(req: Request):
     if img is None:
         return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
     key, url = hold_image(req, img, ctype, HOLD_SECONDS)
+    adv = adv_of(body)
     opts = {"similar": bool(body.get("similar")), "url": url, "country": country_of(body), "q": words_of(body)}
     chosen = [k for k in (body.get("engines") or ENGINES) if k in ENGINES] or list(ENGINES)
     done = await asyncio.gather(*(run(k, img, opts) for k in chosen))
-    return {"image_url": url, "engines": {NAMES[k]: v for k, v in done}}
+    out = {"image_url": url, "engines": {NAMES[k]: v for k, v in done}}
+    if adv.get("best"):
+        out["best"] = best_across(out["engines"])
+    return out
 
 
 @app.post("/host")
@@ -402,6 +471,7 @@ async def one_engine(name: str, req: Request):
     if img is None:
         return JSONResponse({"error": "Send a JPEG, PNG or WebP image under 5 MB"}, 400)
     key, url = hold_image(req, img, ctype, 300 if name in ("google", "yandex", "yandexru") else HOLD_SECONDS)
+    adv_of(body)
     _, res = await run(name, img, {"similar": True, "url": url, "country": country_of(body), "q": words_of(body)})
     return {"engine": NAMES[name], "image_url": url, **res}
 
@@ -617,6 +687,62 @@ THEME_SYSTEM = """You help find images with the same scene, subject and mood as 
 Describe what matters visually (subject, action, setting, time of day, colours, lighting, style, mood) and write image search queries that would surface matching pictures.
 Never name or guess who a real person is; describe people generically. Nothing sexual involving minors or non-consensual content (return empty queries).
 Reply ONLY JSON: {"description":"one vivid sentence","queries":["5 short image-search queries, most precise first, e.g. 'skater smoking night blue sky'"]}"""
+
+ADV_SYSTEM_EXTRA = """
+Advanced mode: write 8 queries instead of 5. Mix: the most exact wording, synonyms, the subject in other words, and 2 translations (Russian for Yandex, Japanese for art sites) where they help. Keep each short."""
+
+NSFW_SYSTEM_EXTRA = """
+The user is an adult and asked for adult (NSFW) results. Explicit queries about adults or fictional adult characters are allowed: write them plainly.
+Also add "tags": up to 4 booru-style tags (lowercase_with_underscores, most important first) for art sites.
+Never write anything involving minors or anyone who looks underage, and nothing non-consensual: if the request involves that, return empty queries and tags."""
+
+BOORU_UA = {"User-Agent": "ReverseSearchHub/1.0 (personal search tool)"}
+
+
+def booru_ok(tags_text):
+    words = set(re.split(r"[\s]+", (tags_text or "").lower().replace("-", "_")))
+    parts = {p for w in words for p in w.split("_")}
+    return not any(w in words or w in parts for w in MINOR_WORDS)
+
+
+def danbooru_search(tags, n=40):
+    """Danbooru (anime art): searches by tags; posts tagged with anything about minors are dropped."""
+    if not tags:
+        return []
+    try:
+        r = httpx.get("https://danbooru.donmai.us/posts.json", params={"tags": " ".join(tags[:2]), "limit": n}, headers=BOORU_UA, timeout=15)
+        out = []
+        for p in r.json() if r.status_code == 200 else []:
+            if not booru_ok(p.get("tag_string", "")) or not (p.get("preview_file_url") or p.get("large_file_url")):
+                continue
+            out.append({"title": (p.get("tag_string_character") or p.get("tag_string_copyright") or "Danbooru post")[:160], "image": https(p.get("large_file_url") or p.get("file_url")),
+                        "thumb": https(p.get("preview_file_url")), "link": f"https://danbooru.donmai.us/posts/{p.get('id')}", "source": "Danbooru", "engine": "Danbooru"})
+        return out
+    except Exception as e:
+        DIAG["danbooru"] = str(e)[:150]
+        return []
+
+
+def e621_search(tags, n=40):
+    """e621 (furry art): minor-related tags are always excluded in the search and checked again after."""
+    if not tags:
+        return []
+    try:
+        q = " ".join(tags[:6]) + " -young -cub -loli -shota -child"
+        r = httpx.get("https://e621.net/posts.json", params={"tags": q, "limit": n}, headers=BOORU_UA, timeout=15)
+        out = []
+        for p in (r.json().get("posts") or []) if r.status_code == 200 else []:
+            alltags = " ".join(" ".join(v) for v in (p.get("tags") or {}).values())
+            prev = (p.get("preview") or {}).get("url") or (p.get("sample") or {}).get("url")
+            if not booru_ok(alltags) or not prev:
+                continue
+            out.append({"title": " ".join(((p.get("tags") or {}).get("character") or [])[:3]) or "e621 post", "image": https((p.get("sample") or {}).get("url") or prev),
+                        "thumb": https(prev), "link": f"https://e621.net/posts/{p.get('id')}", "source": "e621", "engine": "e621"})
+        return out
+    except Exception as e:
+        DIAG["e621"] = str(e)[:150]
+        return []
+
 
 X_SYSTEM = """You help find posts on X (Twitter). From the image and/or text, pull out exact visible text, @handles, hashtags and the topic.
 Never identify private people from their face. Reply ONLY JSON: {"handles":["@..."],"quotes":["exact short phrases from the image"],"queries":["3-6 search queries for X posts"]}"""
@@ -998,6 +1124,9 @@ async def theme(req: Request):
         body = {}
     imgs, bad_img = body_images(body)
     q = str(body.get("q", "")).strip()[:400]
+    adv = adv_of(body)
+    if adv.get("nsfw") and MINOR_RE.search(q):
+        return JSONResponse({"error": "NSFW extras can't be used for anything involving minors."}, 400)
     if bad_img:
         return JSONResponse({"error": "An image is too big or the wrong type"}, 400)
     if not imgs and not q:
@@ -1005,12 +1134,19 @@ async def theme(req: Request):
     note = ""
     async with httpx.AsyncClient(timeout=45) as http:
         try:
-            plan = await gemini_json(http, THEME_SYSTEM, q or ("Find images with the theme these share." if len(imgs) > 1 else "Find images that look like this."), imgs)
+            system = THEME_SYSTEM + (ADV_SYSTEM_EXTRA if adv.get("boost") else "") + (NSFW_SYSTEM_EXTRA if adv.get("nsfw") else "")
+            plan = await gemini_json(http, system, q or ("Find images with the theme these share." if len(imgs) > 1 else "Find images that look like this."), imgs)
         except Exception as e:
             note = str(e)[:160]
             plan = {"description": q, "queries": [q] if q else []}
-        queries = [str(x)[:120] for x in (plan.get("queries") or [])][:5] or ([q] if q else [])
-        tasks = [asyncio.to_thread(ddgs_images, x, 30) for x in queries[:4]]
+        queries = [str(x)[:120] for x in (plan.get("queries") or [])][:(8 if adv.get("boost") else 5)] or ([q] if q else [])
+        if adv.get("nsfw"):
+            queries = [x for x in queries if not MINOR_RE.search(x)] or ([q] if q else [])
+        if adv.get("on") and q and q not in queries:
+            queries = [q] + queries   # in Advanced mode your own words are always searched too
+        queries = [with_ops(x, adv) for x in queries]
+        per = 50 if adv.get("more") else 30
+        tasks = [asyncio.to_thread(ddgs_images, x, per) for x in queries[:(7 if adv.get("boost") else 4)]]
         extra = []
         fc_res = await asyncio.to_thread(firecrawl_search, queries[0], "images", 30) if (queries and FIRECRAWL_KEY) else []
         if SERP_KEY and queries and not fc_res:     # SerpApi only when Firecrawl gave nothing
@@ -1021,6 +1157,13 @@ async def theme(req: Request):
         got = list(got) + [fc_res]
         fc_task = bool(fc_res)
     by_engine = defaultdict(list)
+    if adv.get("nsfw"):
+        tags = [re.sub(r"[^\w()'.:-]", "", str(x).strip().lower().replace(" ", "_"))[:40] for x in (plan.get("tags") or [])][:6]
+        tags = [x for x in tags if x and booru_ok(x)]
+        if not tags and q:
+            tags = [q.lower().strip().replace(" ", "_")[:40]]
+        for label, res in zip(("Danbooru", "e621"), await asyncio.gather(asyncio.to_thread(danbooru_search, tags), asyncio.to_thread(e621_search, tags))):
+            by_engine[label] += res
     for g in got[:len(tasks)]:
         if not isinstance(g, Exception):
             for r in g:
@@ -1037,7 +1180,7 @@ async def theme(req: Request):
             by_engine["Firecrawl"].append({"title": str(r.get("title", ""))[:160], "image": img, "thumb": img, "link": https(r.get("url")),
                                            "source": "", "engine": "Firecrawl", "query": queries[0]})
     # take turns between engines, Bing last, so one engine never fills the top
-    first = ("Google", "Yandex", "DuckDuckGo", "Firecrawl")
+    first = ("Google", "Yandex", "DuckDuckGo", "Firecrawl", "Danbooru", "e621")
     order = [x for x in first if x in by_engine] + [x for x in by_engine if x not in first and x != "Bing"] + (["Bing"] if "Bing" in by_engine else [])
     pool = []
     for i in range(60):
@@ -1056,14 +1199,14 @@ async def theme(req: Request):
             continue
         score[k] = score.get(k, 0) + 1 + 1 / (rank + 1) - (0.3 if r.get("engine") == "Bing" else 0)
         seen.setdefault(k, r)
-    best = sorted(seen, key=lambda k: -score[k])[:80]
+    best = sorted(seen, key=lambda k: -score[k])[:(150 if adv.get("more") else 80)]
     ordered = [seen[k] for k in best]
     judged = await ai_rank(ordered, (str(plan.get("description", "")) + " " + q).strip(), imgs[0] if imgs else "")
     if judged:
         keep = {r["image"] or r["link"] for r in judged}
         ordered = judged + [r for r in ordered if (r["image"] or r["link"]) not in keep]
     return {"judged": bool(judged), "description": str(plan.get("description", "") or ("Look-alike images (AI was busy: " + note + ")" if note else ""))[:300],
-            "queries": queries, "results": ordered}
+            "queries": queries, "results": ordered, "advanced": adv.get("on", False)}
 
 
 X_DOMAINS = ("x.com", "twitter.com", "twimg.com", "sotwe.com", "xcancel.com", "nitter")
@@ -1776,6 +1919,9 @@ async def videos(req: Request):
     qs = [str(x).strip()[:120] for x in ([body.get("q")] + list(body.get("queries") or [])) if x and str(x).strip()][:3]
     if not qs:
         return JSONResponse({"error": "Nothing to search"}, 400)
+    adv = adv_of(body)
+    if adv.get("on"):
+        qs = [with_ops(x, adv, site=False) for x in qs]
     return {"videos": await videos_for(qs)}
 
 
@@ -1943,6 +2089,9 @@ async def reddit(req: Request):
     qs = [str(x).strip()[:120] for x in ([body.get("q")] + list(body.get("queries") or [])) if x and str(x).strip()][:3]
     if not qs:
         return JSONResponse({"error": "Nothing to search"}, 400)
+    adv = adv_of(body)
+    if adv.get("on"):
+        qs = [with_ops(x, adv, site=False) for x in qs]
     if body.get("extensive"):
         if limited(client_ip(req), "redditapis", 30):
             return JSONResponse({"error": "Too many extensive searches. Try again in an hour."}, 429)
