@@ -1186,6 +1186,48 @@ def next_page(text, base):
     return ""
 
 
+# ---------- Your own logins: cookies the user pastes for sites that need an account to search ----------
+import contextvars
+LOGINS = contextvars.ContextVar("logins", default={})
+
+
+def parse_logins(body):
+    """Logins arrive with each search from the user's own device and are never saved on the server."""
+    out = {}
+    for x in (body.get("logins") or [])[:15]:
+        if not isinstance(x, dict):
+            continue
+        host = re.sub(r"[^a-z0-9.-]", "", str(x.get("host", "")).lower().replace("https://", "").replace("http://", "").split("/")[0]).lstrip(".").removeprefix("www.")
+        ck = str(x.get("cookie", ""))[:8000]
+        if "\t" in ck:   # a cookies.txt export: keep name=value pairs
+            pairs = [p.split("\t") for p in ck.splitlines() if p.count("\t") >= 6 and not p.startswith("#")]
+            ck = "; ".join(p[5].strip() + "=" + p[6].strip() for p in pairs)
+        ck = re.sub(r"[\r\n]+", " ", ck).strip().removeprefix("Cookie:").strip()[:4000]
+        if host and "." in host and ck:
+            out[host] = ck
+    LOGINS.set(out)
+    return out
+
+
+def login_for(host):
+    host = (host or "").lower()
+    for h, ck in LOGINS.get().items():
+        if host == h or host.endswith("." + h):
+            return ck
+    return ""
+
+
+async def _add_login(request):
+    ck = login_for(request.url.host)
+    if ck:
+        request.headers["Cookie"] = ck
+
+
+def login_client(**kw):
+    """Like httpx.AsyncClient, but sends your login cookie to the site it belongs to (and only that site)."""
+    return httpx.AsyncClient(event_hooks={"request": [_add_login]}, **kw)
+
+
 async def fetch_site(http, name, url, pages=3):
     """Read the site's results page, and follow its 'next page' link up to `pages` pages."""
     first = await fetch_one_page(http, name, url)
@@ -1228,7 +1270,7 @@ async def fetch_one_page(http, name, url):
 
 async def firecrawl_render(url):
     try:
-        async with httpx.AsyncClient(timeout=60) as fc:
+        async with login_client(timeout=60) as fc:
             r = await fc.post("https://api.firecrawl.dev/v2/scrape", headers={"Authorization": "Bearer " + FIRECRAWL_KEY},
                               json={"url": url, "formats": ["rawHtml"], "waitFor": 2500, "onlyMainContent": False})
         d = (r.json() or {}).get("data") or {}
@@ -1316,6 +1358,7 @@ async def my_sites(req: Request):
         body = await req.json()
     except Exception:
         body = {}
+    parse_logins(body)
     raw_sites = (body.get("sites") or [])[:8]
     if not raw_sites:
         return JSONResponse({"error": "No sites to search"}, 400)
@@ -1363,7 +1406,7 @@ async def my_sites(req: Request):
             return via_site(name, str(s.get("via", "")))
         return fetch_site(http, name, str(s.get("url", ""))[:2000])
 
-    async with httpx.AsyncClient(timeout=20, limits=httpx.Limits(max_connections=8)) as http:
+    async with login_client(timeout=20, limits=httpx.Limits(max_connections=8)) as http:
         per = await asyncio.gather(*(job(http, s) for s in raw_sites))
     # candidates: take turns between sites so every site is represented
     best, i = [], 0
@@ -1404,7 +1447,7 @@ async def ai_rank(items, want: str, ref_data_url: str = "", limit: int = 24):
     if not (GEMINI_KEY or OPENROUTER_KEY) or not items or not (want or ref_data_url):
         return None
     cands = items[:limit]
-    async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=12)) as http:
+    async with login_client(timeout=10, limits=httpx.Limits(max_connections=12)) as http:
         thumbs = await asyncio.gather(*(thumb_data(http, c.get("thumb") or c.get("image")) for c in cands))
     usable = [(i, t) for i, t in enumerate(thumbs) if t]
     if len(usable) < 2:
@@ -1415,7 +1458,7 @@ async def ai_rank(items, want: str, ref_data_url: str = "", limit: int = 24):
     for n, (i, t) in enumerate(usable, 1):
         content += [{"type": "text", "text": f"Candidate {n}"}, {"type": "image_url", "image_url": {"url": t}}]
     try:
-        async with httpx.AsyncClient(timeout=40) as http:
+        async with login_client(timeout=40) as http:
             text = await gemini_raw(http, RANK_SYSTEM, content, 500)
         m = re.search(r"\{[\s\S]*\}", text)
         ranking = (json.loads(m.group(0)) if m else {}).get("ranking") or []
@@ -1965,20 +2008,21 @@ async def probe(req: Request):
         body = await req.json()
     except Exception:
         body = {}
+    parse_logins(body)
     base = str(body.get("url", ""))[:500]
     p = urlparse(base)
     if p.scheme not in ("http", "https") or not p.hostname or not public_host(base):
         return JSONResponse({"error": "Address not allowed"}, 400)
     root = f"{p.scheme}://{p.netloc}"
     upload = None
-    async with httpx.AsyncClient(timeout=10) as http:
+    async with login_client(timeout=10) as http:
         try:
             page = await http.get(base, headers=UA, follow_redirects=True)
             if public_host(str(page.url)):
                 upload = find_upload_form(page.text[:3_000_000], str(page.url))
         except Exception:
             upload = None
-    async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=6)) as http:
+    async with login_client(timeout=10, limits=httpx.Limits(max_connections=6)) as http:
         async def try_one(path):
             url = root + path.format(q="cats")
             r = await fetch_site(http, "probe", url)
@@ -2138,12 +2182,14 @@ async def forum_probe(req: Request):
     if limited(client_ip(req), "forumprobe", 30):
         return JSONResponse({"error": "Too many tries. Try again in an hour."}, 429)
     try:
-        url = str((await req.json()).get("url", ""))[:500]
+        fb = await req.json()
+        url = str(fb.get("url", ""))[:500]
+        parse_logins(fb)
     except Exception:
         url = ""
     if not url.startswith(("http://", "https://")) or not public_host(url):
         return JSONResponse({"error": "Address not allowed"}, 400)
-    async with httpx.AsyncClient(timeout=12) as http:
+    async with login_client(timeout=12) as http:
         return await detect_forum(http, url)
 
 
@@ -2157,6 +2203,7 @@ async def forums(req: Request):
         body = await req.json()
     except Exception:
         body = {}
+    parse_logins(body)
     q = str(body.get("q", "")).strip()[:150]
     tags = [re.sub(r"[^\w\- ]", "", str(t)).strip()[:40] for t in (body.get("tags") or [])][:5]
     tags = [t for t in tags if t]
@@ -2164,7 +2211,7 @@ async def forums(req: Request):
     forums_in = (body.get("forums") or [])[:8]
     if not (q or tags) or not forums_in:
         return JSONResponse({"error": "Add a forum and type keywords or tags"}, 400)
-    async with httpx.AsyncClient(timeout=15, limits=httpx.Limits(max_connections=8)) as http:
+    async with login_client(timeout=15, limits=httpx.Limits(max_connections=8)) as http:
         got = await asyncio.gather(*(forum_search(http, f, q, tags) for f in forums_in), return_exceptions=True)
     out = []
     for f, rows in zip(forums_in, got):
@@ -2177,7 +2224,7 @@ async def forums(req: Request):
             tagged = [r for r in rows if all(t.lower() in (r.get("title", "") + " " + r.get("text", "") + " " + " ".join(r.get("tags", []))).lower() for t in tags)]
             rows = tagged or rows
         out.append({"name": str(f.get("name", ""))[:60] or "Forum", "kind": f.get("kind", "generic"), "results": rows[:30],
-                    "error": "" if rows else "No matching posts (the forum may need you to log in to search, or block automated searches)"})
+                    "error": "" if rows else ("No matching posts, even with your login (it may have expired: copy it again)" if login_for(urlparse(f.get("base") or "https://" + str(f.get("host", ""))).hostname) else "No matching posts. If this forum needs an account to search, add your login under Your logins")})
     # best overall: take turns between forums; the AI orders them when it can
     best, i = [], 0
     while len(best) < 30 and any(i < len(f["results"]) for f in out):
@@ -2188,7 +2235,7 @@ async def forums(req: Request):
     if (GEMINI_KEY or OPENROUTER_KEY or GROQ_KEY) and len(best) > 3:
         try:
             listing = "\n".join(f"{n}. {b['title']} | {b.get('text', '')[:140]}" for n, b in enumerate(best, 1))
-            async with httpx.AsyncClient(timeout=30) as http:
+            async with login_client(timeout=30) as http:
                 txt = await gemini_raw(http, 'Rank forum search results by how well they match the user\'s keywords and tags. Reply ONLY JSON {"order":[numbers best first, only relevant ones]}',
                                        f"Keywords: {q}\nTags: {', '.join(tags)}\nMedia: {media}\nResults:\n{listing}", 300)
             m = re.search(r"\{[\s\S]*\}", txt)
