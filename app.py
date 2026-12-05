@@ -37,6 +37,17 @@ GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 SERP_KEY = os.environ.get("SERPAPI_KEY", "")
 hits: dict[str, deque] = defaultdict(lambda: defaultdict(deque))
+ENGINE_SLOTS = asyncio.Semaphore(4)   # at most 4 engines at once, so the free server doesn't run out of memory
+
+
+@app.middleware("http")
+async def never_crash(request: Request, call_next):
+    """Turn any unexpected server error into a readable JSON error the website can show (with CORS headers)."""
+    try:
+        return await call_next(request)
+    except Exception as e:
+        return JSONResponse({"error": f"Server error: {type(e).__name__}: {str(e)[:150]}"}, 500,
+                            headers={"Access-Control-Allow-Origin": ORIGIN or "*", "Vary": "Origin"})
 TEMP: dict[str, tuple] = {}   # deep-scan images, held in memory for a few seconds only
 
 
@@ -160,12 +171,15 @@ NAMES = {"google": "Google Lens", "yandex": "Yandex", "bing": "Bing", "tineye": 
 
 
 async def run(key, img, opts):
-    async with Network(timeout=ENGINE_TIMEOUT) as client:
+    async with ENGINE_SLOTS:
         try:
-            return key, await asyncio.wait_for(ENGINES[key](client, img, opts), ENGINE_TIMEOUT + 15)
+            async with Network(timeout=ENGINE_TIMEOUT) as client:
+                return key, await asyncio.wait_for(ENGINES[key](client, img, opts), ENGINE_TIMEOUT + 15)
         except asyncio.TimeoutError:
             return key, {"error": "timed out"}
-        except Exception as e:
+        except BaseException as e:  # includes cancellations; one engine must never break the whole search
+            if isinstance(e, (KeyboardInterrupt, SystemExit)):
+                raise
             return key, {"error": (type(e).__name__ + ": " + str(e))[:160]}
 
 
