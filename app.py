@@ -896,9 +896,9 @@ def jina_render(url):
 
 def ddgs_images(q, n=30):
     out = []
-    for backend in ("duckduckgo", "bing"):
+    for backend in ("duckduckgo",):   # Bing left out of word searches on purpose
         try:
-            for r in DDGS(timeout=8).images(q, safesearch="off", max_results=(n * 2 if backend == "bing" else n), backend=backend):
+            for r in DDGS(timeout=8).images(q, safesearch="off", max_results=n, backend=backend):
                 out.append({"title": str(r.get("title", ""))[:160], "image": https(r.get("image")), "thumb": https(r.get("thumbnail")),
                             "link": https(r.get("url")), "source": str(r.get("source", ""))[:60], "query": q,
                             "engine": "Bing" if backend == "bing" else "DuckDuckGo"})
@@ -913,8 +913,6 @@ def ddgs_images(q, n=30):
             img = https(r.get("imageUrl") or r.get("image") or r.get("url"))
             out.append({"title": str(r.get("title", ""))[:160], "image": img, "thumb": img,
                         "link": https(r.get("url") or r.get("source")), "source": "", "query": q, "engine": "Firecrawl"})
-    if not out and NINJA_KEY:   # then Bing Images through OpenWeb Ninja (SafeSearch off)
-        out = norm_images(find_items(ninja_get("realtime-bing-search-data/images", {"q": q, "safe_search": "off"}) or {}), q, "Bing", n)
     if not out and SCRAPINGBEE_KEY:   # then Google Images through ScrapingBee
         out = norm_images(find_items(scrapingbee_google(q, "images") or {}), q, "Google", n)
     if not out and SEARCHAPI_KEY:   # then Google Images through SearchAPI.io
@@ -971,7 +969,7 @@ async def diag():
     """Open this address in a browser to see whether the free searches work from the server."""
     def test():
         try:
-            return len(DDGS(timeout=8).text("cats", max_results=5)), len(DDGS(timeout=8).images("cats", max_results=5, backend="bing"))
+            return len(DDGS(timeout=8).text("cats", max_results=5)), len(DDGS(timeout=8).images("cats", max_results=5, backend="duckduckgo"))
         except Exception as e:
             DIAG["diag"] = (type(e).__name__ + ": " + str(e))[:150]
             return -1, -1
@@ -1324,13 +1322,13 @@ async def my_sites(req: Request):
     want_q = str(body.get("q", "")).strip()[:200]
 
     async def via_site(name, domain):
-        """For sites whose address never changes: search that site through Bing and DuckDuckGo instead."""
+        """For sites whose address never changes: search that site through DuckDuckGo and the backup search services instead."""
         domain = re.sub(r"[^a-z0-9.-]", "", domain.lower())[:100]
         if not domain or not want_q:
             return {"name": name, "results": [], "error": "Type words to search this site"}
         pics = await asyncio.to_thread(ddgs_images, f"site:{domain} {want_q}", 30)
         res = [{"title": p["title"], "thumb": p["thumb"] or p["image"], "link": p["link"] or p["image"], "source": name + " via " + p.get("engine", "search")} for p in pics]
-        return {"name": name, "results": res[:30], "error": "" if res else "Bing and DuckDuckGo have no indexed images from this site for these words"}
+        return {"name": name, "results": res[:30], "error": "" if res else "No search engine has indexed images from this site for these words"}
 
     ref_img = str(body.get("ref") or "")
 
@@ -1578,6 +1576,12 @@ def firecrawl_render_sync(url, wait=2500):
         return ""
 
 
+def youtube_thumb(link):
+    """YouTube videos always have a picture at a fixed address, so use it when a page gives none."""
+    m = re.search(r"(?:youtube\.com/(?:watch\?v=|shorts/|embed/)|youtu\.be/)([\w-]{11})", link or "")
+    return f"https://i.ytimg.com/vi/{m.group(1)}/hqdefault.jpg" if m else ""
+
+
 def google_videos_firecrawl(q, n=12):
     """Google's Videos tab, loaded through Firecrawl (1 Firecrawl credit)."""
     page = render_any("https://www.google.com/search?" + httpx.QueryParams({"q": q, "tbm": "vid", "safe": "off", "hl": "en", "num": 20}).__str__())
@@ -1587,6 +1591,12 @@ def google_videos_firecrawl(q, n=12):
         doc = lxml_html.fromstring(page)
     except Exception:
         return []
+    # Google loads video thumbnails with scripts after the page opens: collect them from those scripts
+    lazy = {}
+    for m in re.finditer(r"var s='(data:image/[^']+)';\s*var ii=\[([^\]]+)\]", page):
+        src = m.group(1).replace("\\x3d", "=").replace("\\/", "/")
+        for i in re.findall(r"'([^']+)'", m.group(2)):
+            lazy[i] = src
     out, seen = [], set()
     for h3 in doc.iter("h3"):
         a_el = next((x for x in h3.iterancestors("a")), None)
@@ -1600,7 +1610,16 @@ def google_videos_firecrawl(q, n=12):
             continue
         seen.add(link)
         box = next((x for x in a_el.iterancestors() if len(x.text_content()) > len(h3.text_content()) + 4), a_el)
-        img = next((i.get("src") for i in box.iter("img") if (i.get("src") or "").startswith(("data:image", "https://"))), "")
+        img = ""
+        for i in box.iter("img"):
+            for cand in (lazy.get(i.get("id") or ""), i.get("data-src"), i.get("data-iurl"), i.get("src")):
+                cand = cand or ""
+                if cand.startswith("https://") or (cand.startswith("data:image/") and not cand.startswith("data:image/gif") and len(cand) > 400):
+                    img = cand
+                    break
+            if img:
+                break
+        img = img or youtube_thumb(link)
         dur = re.search(r"\b(\d{1,2}:\d{2}(?::\d{2})?)\b", box.text_content())
         out.append({"title": h3.text_content().strip()[:160], "link": link, "thumb": thumb_ok(img), "duration": dur.group(1) if dur else "",
                     "publisher": (urlparse(link).hostname or "").replace("www.", ""), "published": "", "query": q, "from": "Google Videos"})
@@ -1644,14 +1663,13 @@ def vk_videos(q, n=8):
 
 
 def ddgs_videos(q, n=12, use_serp=True):
-    """The first videos each engine's own Video tab shows (Google, Yandex, Bing) plus VK, mixed in that order."""
+    """The first videos each engine's own Video tab shows (Google, Yandex) plus VK, mixed in that order."""
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(4) as ex:
         g = ex.submit(google_videos_firecrawl, q, n) if (FIRECRAWL_KEY and use_serp) else None
         y = ex.submit(yandex_videos_direct, q, n)
-        b = ex.submit(bing_videos, q, n)
         v = ex.submit(vk_videos, q, 8)
-        google, yandex, bing, vk = (g.result() if g else []), y.result(), b.result(), v.result()
+        google, yandex, vk = (g.result() if g else []), y.result(), v.result()
     if not yandex and FIRECRAWL_KEY and use_serp:
         yandex = yandex_videos_firecrawl(q, n)
     if not google and SEARCHAPI_KEY and use_serp:
@@ -1663,7 +1681,11 @@ def ddgs_videos(q, n=12, use_serp=True):
         google = serp_videos("google_videos", q, n)
     if not yandex and SERP_KEY and use_serp:
         yandex = serp_videos("yandex_videos", q, n)
-    lists = [google, yandex, bing, vk]
+    lists = [google, yandex, vk]   # Bing's video results left out on purpose
+    for L in lists:
+        for v in L:
+            if not v.get("thumb"):
+                v["thumb"] = youtube_thumb(v.get("link"))
     out, seen = [], set()
     for i in range(n):
         for L in lists:
