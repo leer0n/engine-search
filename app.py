@@ -787,3 +787,21 @@ async def videos(req: Request):
     if not qs:
         return JSONResponse({"error": "Nothing to search"}, 400)
     return {"videos": await videos_for(qs)}
+
+
+# ---------- Thumbnail relay for Incognito: the result site sees your server, not you ----------
+@app.get("/thumb")
+async def thumb(u: str, req: Request):
+    if limited(client_ip(req), "thumb", 1500):
+        return Response(status_code=429)
+    if not u.startswith("https://") or len(u) > 2000 or not public_host(u):
+        return Response(status_code=400)
+    try:
+        async with httpx.AsyncClient(timeout=10) as http:
+            r = await http.get(u, headers=UA, follow_redirects=True)
+        ct = r.headers.get("content-type", "").split(";")[0]
+        if r.status_code != 200 or not ct.startswith("image/") or ct == "image/svg+xml" or len(r.content) > 600_000:
+            return Response(status_code=404)
+        return Response(r.content, media_type=ct, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+    except Exception:
+        return Response(status_code=404)
