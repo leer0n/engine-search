@@ -66,8 +66,18 @@ def https(u) -> str:
     return u[:1000] if u.startswith("https://") else ""
 
 
+def thumb_ok(t) -> str:
+    """Accept normal https thumbnails and small inline (base64) ones, which Google Lens often uses."""
+    t = str(t or "")
+    if t.startswith("//"):
+        t = "https:" + t
+    if re.match(r"^data:image/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$", t) and len(t) < 200_000:
+        return t
+    return https(t)
+
+
 def item(title="", url="", thumb="", source="", similarity=None):
-    out = {"title": str(title or "")[:160], "link": https(url), "thumb": https(thumb), "source": str(source or "")[:80]}
+    out = {"title": str(title or "")[:160], "link": https(url), "thumb": thumb_ok(thumb), "source": str(source or "")[:80]}
     if similarity:
         out["similarity"] = round(float(similarity), 1)
     return out
