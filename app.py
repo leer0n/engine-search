@@ -2290,6 +2290,17 @@ def redtube_videos(q, sort="best", n=30):
         return []
 
 
+def thotsauce_videos(q, sort="best"):
+    """Thotsauce has no word search of its own, so its video pages are found through the search engines (site:thotsauce.ai)."""
+    out = []
+    for r in ddgs_text("site:thotsauce.ai " + q, 20):
+        link = r.get("link", "")
+        if "thotsauce." in link and "/v/" in link and adult_ok(r.get("title"), r.get("text")):
+            out.append({"title": re.sub(r"\s*[|–-]\s*Thotsauce.*$", "", str(r.get("title", "")), flags=re.I)[:160] or "Thotsauce video", "link": link,
+                        "thumb": r.get("thumb", ""), "duration": "", "source": "Thotsauce"})
+    return out[:20]
+
+
 def spankbang_videos(q, sort="best"):
     o = {"best": "", "new": "?o=new", "top": "?o=popular"}[sort]
     rows = tube_page("spankbang", "https://spankbang.com/s/" + quote_plus(q) + "/" + o, r"^/\w+/video/", "https://spankbang.com")
@@ -2316,7 +2327,7 @@ async def nsfw_videos(req: Request):
         return JSONResponse({"error": "NSFW mode can't be used for anything involving minors, non-consent, hidden cameras or animals."}, 400)
     jobs = {"Eporner": eporner_videos, "Pornhub": pornhub_videos, "XVideos": xvideos_videos, "xHamster": xhamster_videos,
             "SpankBang": spankbang_videos, "HomeMoviesTube": homemoviestube_videos, "Motherless": motherless_videos,
-            "XNXX": xnxx_videos, "YouPorn": youporn_videos, "RedTube": redtube_videos, "Tube8": tube8_videos, "RedGifs": redgifs_clips}
+            "XNXX": xnxx_videos, "YouPorn": youporn_videos, "RedTube": redtube_videos, "Tube8": tube8_videos, "Thotsauce": thotsauce_videos, "RedGifs": redgifs_clips}
     if body.get("amateur"):   # amateur focus: homemade and amateur sites first, and the word "amateur" added for the others
         q2 = q if "amateur" in q.lower() or "homemade" in q.lower() else q + " amateur"
         def with_amateur(f):
