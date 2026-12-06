@@ -20,7 +20,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from ddgs import DDGS
-from PicImageSearch import (Ascii2D, BaiDu, Bing, Copyseeker, GoogleLens, Iqdb,
+from PicImageSearch import (AnimeTrace, Ascii2D, Lenso, BaiDu, Bing, Copyseeker, GoogleLens, Iqdb,
                             Network, SauceNAO, Tineye, TraceMoe, Yandex)
 
 ACCESS_CODE = os.environ.get("ACCESS_CODE", "")
@@ -124,6 +124,8 @@ def adv_of(body):
     s = lambda k, n=120: re.sub(r"[\r\n\"]", " ", str(d.get(k) or "")).strip()[:n]
     adv = {"on": bool(d.get("on")), "more": bool(d.get("more")), "best": bool(d.get("best")), "boost": bool(d.get("boost")),
            "nsfw": bool(d.get("nsfw")), "exact": s("exact"), "exclude": s("exclude"), "site": re.sub(r"[^\w.-]", "", s("site", 80))}
+    adv["only_boards"] = bool(d.get("only_boards"))   # search the art boards only (no web search)
+    adv["tags_mode"] = bool(d.get("tags_mode"))       # the words are exact tags: no AI rewriting
     adv["sort"] = d.get("sort") if d.get("sort") in ("best", "new", "top") else "best"
     adv["media"] = d.get("media") if d.get("media") in ("all", "images", "videos", "gifs") else "all"
     boards = d.get("boards")
@@ -254,6 +256,24 @@ async def tracemoe(c, img, opts):
         out.append(item(f"{name}{ep}", f"https://anilist.co/anime/{i.anilist}", i.thumbnail, "trace.moe", i.similarity))
     return {"exact": clean(out[:1]), "similar": clean(out[1:])}
 
+async def lenso(c, img, opts):
+    """Lenso: duplicates and similar images, places and related pictures. Its 'people' (face) results are never used."""
+    r = await Lenso(client=c).search(file=img)
+    return {"exact": rows(r.duplicates, "Lenso"), "similar": rows(list(r.similar) + list(r.related) + list(r.places), "Lenso"), "page": getattr(r, "url", "")}
+
+
+async def animetrace(c, img, opts):
+    """AnimeTrace: names anime and game characters in a picture (drawn characters only)."""
+    r = await AnimeTrace(client=c, is_multi=1).search(file=img)
+    out = []
+    for hit in r.raw[:4]:
+        for ch in (getattr(hit, "characters", None) or [])[:3]:
+            name, work = getattr(ch, "name", ""), getattr(ch, "work", "")
+            if name:
+                out.append(item(f"{name} ({work})" if work else name, "https://anilist.co/search/characters?search=" + quote(name), "", work or "AnimeTrace"))
+    return {"exact": clean(out[:1]), "similar": clean(out[1:])}
+
+
 async def copyseeker(c, img, opts):
     r = await Copyseeker(client=c).search(file=img)
     return {"exact": rows(r.raw), "similar": []}
@@ -361,9 +381,11 @@ async def x_engine(c, img, opts):
 
 
 ENGINES = {"google": google, "yandex": yandex, "bing": bing, "tineye": tineye, "sauce": saucenao,
-           "iqdb": iqdb, "ascii2d": ascii2d, "trace": tracemoe, "copyseeker": copyseeker, "baidu": baidu, "reddit": reddit_engine, "yandexru": yandex_ru, "x": x_engine}
+           "iqdb": iqdb, "ascii2d": ascii2d, "trace": tracemoe, "copyseeker": copyseeker, "baidu": baidu, "reddit": reddit_engine, "yandexru": yandex_ru, "x": x_engine,
+           "lenso": lenso, "animetrace": animetrace}
 NAMES = {"x": "X / Sotwe", "reddit": "Reddit", "yandexru": "Yandex RU", "google": "Google Lens", "yandex": "Yandex", "bing": "Bing", "tineye": "TinEye", "sauce": "SauceNAO",
-         "iqdb": "IQDB", "ascii2d": "ascii2d", "trace": "trace.moe", "copyseeker": "Copyseeker", "baidu": "Baidu"}
+         "iqdb": "IQDB", "ascii2d": "ascii2d", "trace": "trace.moe", "copyseeker": "Copyseeker", "baidu": "Baidu",
+         "lenso": "Lenso", "animetrace": "AnimeTrace"}
 
 
 async def run(key, img, opts):
@@ -745,7 +767,7 @@ def danbooru_search(tags, n=40):
                 continue
             out.append({"title": (p.get("tag_string_character") or p.get("tag_string_copyright") or "Danbooru post")[:160], "image": https(p.get("large_file_url") or p.get("file_url")),
                         "thumb": https(p.get("preview_file_url")), "link": f"https://danbooru.donmai.us/posts/{p.get('id')}", "source": "Danbooru", "engine": "Danbooru",
-                        "tags": p.get("tag_string_general", "")})
+                        "tags": p.get("tag_string_general", ""), "orig": https(p.get("source")) if str(p.get("source") or "").startswith("http") else ""})
         return out
     except Exception as e:
         DIAG["danbooru"] = str(e)[:150]
@@ -767,7 +789,8 @@ def e621_search(tags, n=40):
                 continue
             out.append({"title": " ".join(((p.get("tags") or {}).get("character") or [])[:3]) or "e621 post", "image": https((p.get("sample") or {}).get("url") or prev),
                         "thumb": https(prev), "link": f"https://e621.net/posts/{p.get('id')}", "source": "e621", "engine": "e621",
-                        "tags": " ".join((p.get("tags") or {}).get("general") or [])})
+                        "tags": " ".join((p.get("tags") or {}).get("general") or []),
+                        "orig": next((https(s) for s in (p.get("sources") or []) if str(s).startswith("http") and "e621" not in s), "")})
         return out
     except Exception as e:
         DIAG["e621"] = str(e)[:150]
@@ -777,8 +800,8 @@ def e621_search(tags, n=40):
 MINOR_EXCLUDE = " -loli -lolicon -shota -shotacon -child -young -toddler"
 
 
-def _post_row(engine, site, pid, thumb, image, tags):
-    return {"title": " ".join(str(tags or "").split()[:6])[:160] or engine + " post", "image": https(image or thumb), "thumb": https(thumb),
+def _post_row(engine, site, pid, thumb, image, tags, orig=""):
+    return {"orig": https(orig) if str(orig or "").startswith("http") else "","title": " ".join(str(tags or "").split()[:6])[:160] or engine + " post", "image": https(image or thumb), "thumb": https(thumb),
             "link": site.format(id=pid), "source": engine, "engine": engine, "tags": str(tags or "")}
 
 
@@ -795,7 +818,7 @@ def dapi_search(name, engine, url, site, key, user, tags, n=40):
             return []
         d = r.json() if r.text.strip() else []
         posts = d.get("post", []) if isinstance(d, dict) else (d if isinstance(d, list) else [])
-        return [_post_row(engine, site, p.get("id"), p.get("preview_url"), p.get("sample_url") or p.get("file_url"), p.get("tags"))
+        return [_post_row(engine, site, p.get("id"), p.get("preview_url"), p.get("sample_url") or p.get("file_url"), p.get("tags"), p.get("source"))
                 for p in posts if isinstance(p, dict) and booru_ok(p.get("tags", "")) and p.get("preview_url")]
     except Exception as e:
         DIAG[name] = str(e)[:150]
@@ -810,7 +833,7 @@ def moebooru_search(name, engine, base, tags, n=40):
         r = httpx.get(base + "/post.json", params={"tags": " ".join(tags[:3] + board_extras("moe")) + " -loli -shota", "limit": n}, headers=BOORU_UA, timeout=12)
         if not check_status(name, r):
             return []
-        return [_post_row(engine, base + "/post/show/{id}", p.get("id"), p.get("preview_url"), p.get("sample_url") or p.get("file_url"), p.get("tags"))
+        return [_post_row(engine, base + "/post/show/{id}", p.get("id"), p.get("preview_url"), p.get("sample_url") or p.get("file_url"), p.get("tags"), p.get("source"))
                 for p in (r.json() or []) if isinstance(p, dict) and booru_ok(p.get("tags", "")) and p.get("preview_url")]
     except Exception as e:
         DIAG[name] = str(e)[:150]
@@ -1143,7 +1166,7 @@ def ddgs_text(q, n=10):
     out = []
     try:
         out = [{"title": str(r.get("title", ""))[:160], "link": https(r.get("href")), "text": str(r.get("body", ""))[:240]}
-               for r in DDGS(timeout=8).text(q, safesearch="off", max_results=n)]
+               for r in DDGS(timeout=8).text(q, safesearch="off", max_results=n, backend="duckduckgo, brave, mojeek, startpage, yahoo, google, yandex")]
     except Exception as e:
         DIAG["text"] = (type(e).__name__ + ": " + str(e))[:150]
     if not out:   # free search blocked: Exa, then Tavily, then Firecrawl
@@ -1222,10 +1245,12 @@ async def theme(req: Request):
     tags, extra_rows = [], defaultdict(list)
     async with httpx.AsyncClient(timeout=15) as http:
         try:
+            if adv.get("tags_mode") or adv.get("only_boards"):
+                raise RuntimeError("exact tags: AI not used")
             system = THEME_SYSTEM + (ADV_SYSTEM_EXTRA if adv.get("boost") else "") + (NSFW_SYSTEM_EXTRA if adv.get("nsfw") else "")
             plan = await asyncio.wait_for(gemini_json(http, system, q or ("Find images with the theme these share." if len(imgs) > 1 else "Find images that look like this."), imgs), 16)
         except Exception as e:
-            note = (str(e) or type(e).__name__)[:160]
+            note = "" if adv.get("tags_mode") or adv.get("only_boards") else (str(e) or type(e).__name__)[:160]
             plan = {"description": q, "queries": [qw] if qw else []}
         if not isinstance(plan, dict):
             plan = {"description": q, "queries": [qw] if qw else []}
@@ -1237,12 +1262,12 @@ async def theme(req: Request):
         queries = [with_ops(x, adv) for x in queries]
         per = 50 if adv.get("more") else 30
         jobs = {}
-        for i, x in enumerate(queries[:(7 if adv.get("boost") else 4)]):
+        for i, x in enumerate([] if adv.get("only_boards") else queries[:(7 if adv.get("boost") else 4)]):
             jobs[("q", i)] = asyncio.ensure_future(asyncio.to_thread(ddgs_images, x, per))
-        if queries and FIRECRAWL_KEY:
+        if queries and FIRECRAWL_KEY and not adv.get("only_boards"):
             jobs[("fc",)] = asyncio.ensure_future(asyncio.to_thread(firecrawl_search, queries[0], "images", 30))
         if adv.get("nsfw"):
-            user_tags = [x.strip().lower().replace(" ", "_") for x in q.split(",")] if "," in q else []
+            user_tags = [x.strip().lower().replace(" ", "_") for x in q.split(",")] if ("," in q or adv.get("tags_mode")) else []
             ai_tags = [re.sub(r"[^\w()'.:-]", "", str(x).strip().lower().replace(" ", "_"))[:40] for x in (plan.get("tags") or [])]
             tags = [x for x in dict.fromkeys(user_tags + ai_tags) if x and booru_ok(x)][:6]
             if not tags and q:
@@ -1254,7 +1279,7 @@ async def theme(req: Request):
         for f in pending:
             f.cancel()   # slow sources are skipped this time
         res_of = {k: f.result() for k, f in jobs.items() if f in done and not f.cancelled() and f.exception() is None}
-        if SERP_KEY and queries and not res_of.get(("fc",)) and left() > 12:   # SerpApi only when Firecrawl gave nothing
+        if SERP_KEY and queries and not adv.get("only_boards") and not res_of.get(("fc",)) and left() > 12:   # SerpApi only when Firecrawl gave nothing
             for label, params in (("Yandex", {"engine": "yandex_images", "text": queries[0]}), ("Google", {"engine": "google_images", "q": queries[0], "safe": "off"})):
                 try:
                     d = await asyncio.wait_for(serp_get(http, params), 10)
@@ -1315,6 +1340,16 @@ async def theme(req: Request):
             judged = await asyncio.wait_for(ai_rank(ordered, (str(plan.get("description", "")) + " " + q).strip(), imgs[0] if imgs else ""), min(16, left()))
         except Exception:
             judged = None
+    # original sources: where the art boards say each picture was first posted (artist pages, Pixiv, X and so on)
+    origins, seen_o = [], set()
+    if adv.get("nsfw"):
+        for label in by_engine:
+            for r in by_engine[label]:
+                k = link_key(r.get("orig"))
+                if k and k not in seen_o:
+                    seen_o.add(k)
+                    origins.append({"title": (urlparse(r["orig"]).hostname or "").replace("www.", ""), "link": r["orig"], "thumb": r.get("thumb", ""),
+                                    "image": r.get("image", ""), "engine": "Original source", "board": label, "board_link": r.get("link", "")})
     # related tags: the tags that come up most in the art-board results (never anything about minors)
     related = []
     if adv.get("nsfw"):
@@ -1328,7 +1363,7 @@ async def theme(req: Request):
         ordered = judged + [r for r in ordered if (r["image"] or r["link"]) not in keep]
     return {"judged": bool(judged), "description": str(plan.get("description", "") or ("Look-alike images (AI was busy: " + note + ")" if note else ""))[:300],
             "queries": queries, "results": ordered, "advanced": adv.get("on", False),
-            "sources": {k: v[:60] for k, v in by_engine.items() if v} if adv.get("nsfw") else {}, "related_tags": related, "tags_used": tags,
+            "sources": {k: v[:60] for k, v in by_engine.items() if v} if adv.get("nsfw") else {}, "related_tags": related, "tags_used": tags, "origins": origins[:60],
             "best": [{**seen[k], "engines": sorted(found_by[k]), "times": len(found_q[k])} for k in best
                      if len(found_by[k]) >= 2 or len(found_q[k]) >= 3][:40] if adv.get("best") else []}
 
@@ -1412,7 +1447,7 @@ async def x_search(req: Request):
 
 # ---------- My sites: fetch the user's own search pages and pull out image results ----------
 import ipaddress, socket
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, quote_plus, urljoin, urlparse
 from lxml import html as lxml_html
 
 BAD_IMG = re.compile(r"(logo|icon|sprite|avatar|favicon|blank|pixel|spinner|badge|emoji|\.svg)", re.I)
@@ -2055,9 +2090,14 @@ async def videos(req: Request):
 _redgifs = {"token": "", "exp": 0}
 
 
+NONCON_RE = re.compile(r"\b(rape[ds]?|raping|forced|non[ -]?con|nonconsensual|drugged|passed[ -]?out|unconscious|sleeping|asleep|hidden[ -]?cams?|spy[ -]?cams?|"
+                       r"upskirt|creepshot|voyeur|revenge|leaked|k9|dog|dogs|horse|animal|animals|bestiality|zoo|zoophilia|incest)\b", re.I)
+
+
 def adult_ok(*texts):
-    """Drops anything whose title or tags mention minors (also 'teen', to be safe)."""
-    return not MINOR_RE.search(" ".join(str(t or "") for t in texts).replace("_", " ").replace("-", " "))
+    """For real videos: drops anything that mentions minors (also 'teen', to be safe), non-consent, hidden cameras or animals."""
+    t = " ".join(str(x or "") for x in texts).replace("_", " ").replace("-", " ")
+    return not MINOR_RE.search(t) and not NONCON_RE.search(t)
 
 
 def eporner_videos(q, sort="best", n=30):
@@ -2127,6 +2167,137 @@ def redgifs_clips(q, sort="best", n=40):
         return []
 
 
+BLOCK_MARKS = ("cf-chl", "Just a moment...", "challenge-platform", "Attention Required", "captcha")
+
+
+def tube_page(name, url, link_rx, base):
+    """Reads a video site's own search results page (only when it opens normally: browser checks are never bypassed)."""
+    if not usable(name):
+        return []
+    try:
+        r = httpx.get(url, headers={**UA, "Accept-Language": "en-US,en;q=0.9"}, timeout=12, follow_redirects=True)
+        if not check_status(name, r):
+            return []
+        text = r.text
+        if any(m in text[:30000] for m in BLOCK_MARKS):
+            mark_down(name, "the site asked for a browser check, so it is skipped", 30)
+            return []
+        doc = lxml_html.fromstring(text)
+        rx, found = re.compile(link_rx), {}
+        for a_el in doc.iter("a"):   # a video's picture and its title are often in two different links: join them
+            href = a_el.get("href") or ""
+            if not rx.search(href):
+                continue
+            link = urljoin(base, href.split("#")[0].split("?")[0])
+            v = found.setdefault(link, {"thumb": "", "title": "", "duration": ""})
+            img = next(iter(a_el.iter("img")), None)
+            if img is not None and not v["thumb"]:
+                v["thumb"] = next((x for x in (img.get("data-src"), img.get("data-thumb_url"), img.get("data-original"), img.get("data-sfwthumb"), img.get("src"))
+                                   if x and not x.startswith("data:") and not x.endswith((".gif", ".svg"))), "")
+                v["title"] = v["title"] or (img.get("alt") or "").strip()
+            v["title"] = v["title"] or (a_el.get("title") or a_el.text_content() or "").strip()
+            box = a_el.getparent()
+            if box is not None and not v["duration"]:
+                m = re.search(r"\b(\d{1,2}:\d{2}(?::\d{2})?|\d{1,3}\s?min)\b", box.text_content()[:400])
+                v["duration"] = m.group(1) if m else ""
+        out = []
+        for link, v in found.items():
+            if v["thumb"] and v["title"] and adult_ok(v["title"]):
+                out.append({"title": re.sub(r"\s+", " ", v["title"])[:160], "link": link, "thumb": https(urljoin(base, v["thumb"])),
+                            "duration": v["duration"], "source": name})
+            if len(out) >= 30:
+                break
+        if not out:
+            DIAG[name] = "page opened but no videos were recognised"
+        return out
+    except Exception as e:
+        mark_down(name, e, 5)
+        return []
+
+
+def xvideos_videos(q, sort="best"):
+    o = {"best": "relevance", "new": "uploaddate", "top": "views"}[sort]
+    rows = tube_page("xvideos", "https://www.xvideos.com/?k=" + quote_plus(q) + "&sort=" + o, r"^/video[.\d-]", "https://www.xvideos.com")
+    for r in rows:
+        r["source"] = "XVideos"
+    return rows
+
+
+def xhamster_videos(q, sort="best"):
+    o = {"best": "", "new": "?sort=newest", "top": "?sort=views"}[sort]
+    rows = tube_page("xhamster", "https://xhamster.com/search/" + quote(q) + o, r"(xhamster\.\w+)?/videos/[\w-]+", "https://xhamster.com")
+    for r in rows:
+        r["source"] = "xHamster"
+    return rows
+
+
+def homemoviestube_videos(q, sort="best"):
+    o = {"best": "relevancy", "new": "newest", "top": "views"}[sort]
+    rows = tube_page("homemoviestube", "https://www.homemoviestube.com/search/videos/" + quote(q) + "?sortby=" + o, r"/videos/\d+/", "https://www.homemoviestube.com")
+    for r in rows:
+        r["source"] = "HomeMoviesTube"
+    return rows
+
+
+def motherless_videos(q, sort="best"):
+    rows = tube_page("motherless", "https://motherless.com/term/videos/" + quote(q), r"^(https://motherless\.com)?/[A-F0-9]{6,8}/?$", "https://motherless.com")
+    for r in rows:
+        r["source"] = "Motherless"
+    return rows
+
+
+def _tube(name, label, url, rx, base):
+    rows = tube_page(name, url, rx, base)
+    for r in rows:
+        r["source"] = label
+    return rows
+
+
+def xnxx_videos(q, sort="best"):
+    return _tube("xnxx", "XNXX", "https://www.xnxx.com/search/" + {"best": "", "new": "hits/", "top": "rating/"}[sort] + quote_plus(q), r"^/video-[a-z0-9]+/", "https://www.xnxx.com")
+
+
+def youporn_videos(q, sort="best"):
+    o = {"best": "", "new": "&sort=time", "top": "&sort=views"}[sort]
+    return _tube("youporn", "YouPorn", "https://www.youporn.com/search/?query=" + quote_plus(q) + o, r"^/watch/\d+/", "https://www.youporn.com")
+
+
+def tube8_videos(q, sort="best"):
+    return _tube("tube8", "Tube8", "https://www.tube8.com/searches.html?q=" + quote_plus(q), r"/porn-video/\d+/", "https://www.tube8.com")
+
+
+def redtube_videos(q, sort="best", n=30):
+    """RedTube: public search API."""
+    if not usable("redtube"):
+        return []
+    params = {"data": "redtube.Videos.searchVideos", "output": "json", "search": q, "thumbsize": "big"}
+    if sort != "best":
+        params["ordering"] = {"new": "newest", "top": "mostviewed"}[sort]
+    try:
+        r = httpx.get("https://api.redtube.com/", params=params, headers=UA, timeout=12)
+        if not check_status("redtube", r):
+            return []
+        out = []
+        for row in (r.json().get("videos") or [])[:n]:
+            v = row.get("video", row) if isinstance(row, dict) else {}
+            tags = " ".join((t.get("tag_name", "") if isinstance(t, dict) else str(t)) for t in (v.get("tags") or []))
+            if adult_ok(v.get("title"), tags) and https(v.get("url")):
+                out.append({"title": str(v.get("title", ""))[:160], "link": https(v.get("url")), "thumb": https(v.get("default_thumb") or v.get("thumb")),
+                            "duration": str(v.get("duration", "")), "source": "RedTube"})
+        return out
+    except Exception as e:
+        mark_down("redtube", e, 5)
+        return []
+
+
+def spankbang_videos(q, sort="best"):
+    o = {"best": "", "new": "?o=new", "top": "?o=popular"}[sort]
+    rows = tube_page("spankbang", "https://spankbang.com/s/" + quote_plus(q) + "/" + o, r"^/\w+/video/", "https://spankbang.com")
+    for r in rows:
+        r["source"] = "SpankBang"
+    return rows
+
+
 @app.post("/nsfwvideos")
 async def nsfw_videos(req: Request):
     if (bad := gate(req)):
@@ -2142,16 +2313,58 @@ async def nsfw_videos(req: Request):
     if not q:
         return JSONResponse({"error": "Type something to search"}, 400)
     if not adult_ok(q):
-        return JSONResponse({"error": "NSFW mode can't be used for anything involving minors."}, 400)
-    jobs = {"Eporner": eporner_videos, "Pornhub": pornhub_videos, "RedGifs": redgifs_clips}
+        return JSONResponse({"error": "NSFW mode can't be used for anything involving minors, non-consent, hidden cameras or animals."}, 400)
+    jobs = {"Eporner": eporner_videos, "Pornhub": pornhub_videos, "XVideos": xvideos_videos, "xHamster": xhamster_videos,
+            "SpankBang": spankbang_videos, "HomeMoviesTube": homemoviestube_videos, "Motherless": motherless_videos,
+            "XNXX": xnxx_videos, "YouPorn": youporn_videos, "RedTube": redtube_videos, "Tube8": tube8_videos, "RedGifs": redgifs_clips}
+    if body.get("amateur"):   # amateur focus: homemade and amateur sites first, and the word "amateur" added for the others
+        q2 = q if "amateur" in q.lower() or "homemade" in q.lower() else q + " amateur"
+        def with_amateur(f):
+            return lambda _q, so="best": f(q2, so)
+        jobs = {k: (fn if k in ("HomeMoviesTube", "Motherless") else with_amateur(fn)) for k, fn in jobs.items()}
     if body.get("gifs"):
         jobs = {"RedGifs": redgifs_clips}
+    only = [s for s in (body.get("sites") or []) if s in jobs]
+    if only:   # search one site (or a few) alone
+        jobs = {k: jobs[k] for k in only}
     futs = {k: asyncio.ensure_future(asyncio.to_thread(fn, q, sort)) for k, fn in jobs.items()}
     done, pending = await asyncio.wait(list(futs.values()), timeout=25)
     for f in pending:
         f.cancel()
     out = {k: (f.result() if f in done and not f.cancelled() and f.exception() is None else []) for k, f in futs.items()}
-    return {"sources": out, "paused": [k for k in ("eporner", "pornhub", "redgifs") if not usable(k)]}
+    return {"sources": out, "paused": [k for k in ("eporner", "pornhub", "xvideos", "xhamster", "spankbang", "homemoviestube", "motherless", "xnxx", "youporn", "redtube", "tube8", "redgifs") if not usable(k)]}
+
+
+@app.post("/nsfwtags")
+async def nsfw_tags(req: Request):
+    """Popular tags from the art boards, optionally starting with what you typed. Tags about minors are never listed."""
+    if (bad := gate(req)):
+        return bad
+    if limited(client_ip(req), "nsfwtags", 200):
+        return JSONResponse({"error": "Too many tag lookups. Try again in an hour."}, 429)
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    pre = re.sub(r"[^\w()'.:-]", "", str(body.get("q", "")).strip().lower().replace(" ", "_"))[:40]
+    if pre and not booru_ok(pre):
+        return {"tags": []}
+    match = (pre + "*") if pre else "*"
+
+    def get(url):
+        try:
+            r = httpx.get(url, params={"search[name_matches]": match, "search[order]": "count", "search[category]": 0, "limit": 40}, headers=BOORU_UA, timeout=10)
+            return r.json() if r.status_code == 200 and isinstance(r.json(), list) else []
+        except Exception:
+            return []
+    lists = await asyncio.gather(asyncio.to_thread(get, "https://e621.net/tags.json"), asyncio.to_thread(get, "https://danbooru.donmai.us/tags.json"))
+    count = Counter()
+    for lst in lists:
+        for t in lst:
+            name = str(t.get("name", ""))
+            if name and booru_ok(name) and not NONCON_RE.search(name.replace("_", " ")):
+                count[name] += int(t.get("post_count") or 0)
+    return {"tags": [{"name": n, "count": c} for n, c in count.most_common(40)]}
 
 
 # ---------- Thumbnail relay for Incognito: the result site sees your server, not you ----------
