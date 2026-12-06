@@ -1947,14 +1947,17 @@ def google_videos_firecrawl(q, n=12):
         a_el = next((x for x in h3.iterancestors("a")), None)
         if a_el is None:
             continue
-        link = a_el.get("href") or ""
+        # Google now wraps links (google.com/goto?url=...); the real address and video id sit on the result's container
+        holder = next((x for x in h3.iterancestors() if x.get("data-curl") or x.get("data-surl")), None)
+        link = (holder.get("data-curl") or holder.get("data-surl")) if holder is not None else (a_el.get("href") or "")
         if link.startswith("/url?"):
             link = dict(httpx.QueryParams(link.split("?", 1)[1])).get("q", "")
         link = https(link)
         if not link or "google." in link or link in seen:
             continue
         seen.add(link)
-        box = next((x for x in a_el.iterancestors() if len(x.text_content()) > len(h3.text_content()) + 4), a_el)
+        box = holder if holder is not None else next((x for x in a_el.iterancestors() if len(x.text_content()) > len(h3.text_content()) + 4), a_el)
+        vid = holder.get("data-vid", "") if holder is not None else ""
         img = ""
         for i in box.iter("img"):
             for cand in (lazy.get(i.get("id") or ""), i.get("data-src"), i.get("data-iurl"), i.get("src")):
@@ -1964,10 +1967,10 @@ def google_videos_firecrawl(q, n=12):
                     break
             if img:
                 break
-        img = img or youtube_thumb(link)
+        img = img or youtube_thumb(link) or (f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if re.fullmatch(r"[\w-]{11}", vid or "") else "")
         dur = re.search(r"\b(\d{1,2}:\d{2}(?::\d{2})?)\b", box.text_content())
         out.append({"title": h3.text_content().strip()[:160], "link": link, "thumb": thumb_ok(img), "duration": dur.group(1) if dur else "",
-                    "publisher": (urlparse(link).hostname or "").replace("www.", ""), "published": "", "query": q, "from": "Google Videos"})
+                    "publisher": (holder.get("data-pubr") if holder is not None and holder.get("data-pubr") else (urlparse(link).hostname or "").replace("www.", "")), "published": "", "query": q, "from": "Google Videos"})
         if len(out) >= n:
             break
     if not out:
@@ -2141,17 +2144,24 @@ def pornhub_videos(q, sort="best", n=30):
 
 
 def redgifs_clips(q, sort="best", n=40):
+    """RedGifs: its tokens are tied to the IP that asked for them, so on a 401 it gets a fresh token and tries once more."""
     if not usable("redgifs"):
         return []
+    order = {"best": "trending", "new": "latest", "top": "top"}[sort]
     try:
-        if _redgifs["exp"] < time.time():
-            t = httpx.get("https://api.redgifs.com/v2/auth/temporary", headers=UA, timeout=10).json()
-            _redgifs.update(token=t.get("token", ""), exp=time.time() + 3600 * 12)
-        order = {"best": "trending", "new": "latest", "top": "top"}[sort]
-        r = httpx.get("https://api.redgifs.com/v2/gifs/search", params={"search_text": q, "order": order, "count": n},
-                      headers={**UA, "Authorization": "Bearer " + _redgifs["token"]}, timeout=12)
+        r = None
+        for attempt in range(2):
+            if _redgifs["exp"] < time.time() or attempt:
+                t = httpx.get("https://api.redgifs.com/v2/auth/temporary", headers=UA, timeout=10).json()
+                _redgifs.update(token=t.get("token", ""), exp=time.time() + 3600 * 12)
+            r = httpx.get("https://api.redgifs.com/v2/gifs/search", params={"search_text": q, "order": order, "count": n},
+                          headers={**UA, "Authorization": "Bearer " + _redgifs["token"]}, timeout=12)
+            if r.status_code != 401:
+                break
         if r.status_code == 401:
             _redgifs["exp"] = 0
+            DIAG["redgifs"] = "token refused twice (401)"
+            return []
         if not check_status("redgifs", r):
             return []
         out = []
@@ -2161,6 +2171,8 @@ def redgifs_clips(q, sort="best", n=40):
                 out.append({"title": " ".join((g.get("tags") or [])[:5])[:160] or "RedGifs clip", "link": f"https://www.redgifs.com/watch/{g.get('id')}",
                             "thumb": https(urls.get("thumbnail") or urls.get("poster")), "duration": (str(int(g.get("duration") or 0)) + "s") if g.get("duration") else "",
                             "views": g.get("views"), "source": "RedGifs"})
+        if not out:
+            DIAG["redgifs"] = f"no clips (status {r.status_code})"
         return out
     except Exception as e:
         mark_down("redgifs", e, 5)
@@ -2179,9 +2191,6 @@ def tube_page(name, url, link_rx, base):
         if not check_status(name, r):
             return []
         text = r.text
-        if any(m in text[:30000] for m in BLOCK_MARKS):
-            mark_down(name, "the site asked for a browser check, so it is skipped", 30)
-            return []
         doc = lxml_html.fromstring(text)
         rx, found = re.compile(link_rx), {}
         for a_el in doc.iter("a"):   # a video's picture and its title are often in two different links: join them
@@ -2207,6 +2216,9 @@ def tube_page(name, url, link_rx, base):
                             "duration": v["duration"], "source": name})
             if len(out) >= 30:
                 break
+        if not out and any(m in text[:30000] for m in BLOCK_MARKS):   # only a real browser-check page counts, not a page that merely mentions captcha
+            mark_down(name, "the site asked for a browser check, so it is skipped", 30)
+            return []
         if not out:
             DIAG[name] = "page opened but no videos were recognised"
         return out
@@ -2303,7 +2315,7 @@ def thotsauce_videos(q, sort="best"):
 
 def spankbang_videos(q, sort="best"):
     o = {"best": "", "new": "?o=new", "top": "?o=popular"}[sort]
-    rows = tube_page("spankbang", "https://spankbang.com/s/" + quote_plus(q) + "/" + o, r"^/\w+/video/", "https://spankbang.com")
+    rows = tube_page("spankbang", "https://spankbang.com/s/" + quote_plus(q) + "/" + o, r"(spankbang\.com)?/\w+/video/", "https://spankbang.com")
     for r in rows:
         r["source"] = "SpankBang"
     return rows
